@@ -53,3 +53,12 @@ func Test_ScopesFromContext_SurvivesAnUnrelatedContext(t *testing.T) {
 
 	then.AssertThat(t, btpingo.HasScope(ctx, "myapp!t1234.ReadData"), is.False())
 }
+
+// Test_MissingScopeMessage_NamesTheScope pins the message: the old fixed
+// text first (runbooks and log filters match it), then the qualified scope.
+func Test_MissingScopeMessage_NamesTheScope(t *testing.T) {
+	got := btpingo.MissingScopeMessage("myapp!t1234.User")
+	if got != "missing required scope myapp!t1234.User" {
+		t.Errorf("got %q", got)
+	}
+}

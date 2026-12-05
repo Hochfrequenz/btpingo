@@ -59,6 +59,9 @@ func Test_Auth_RejectionsAnswerEachProtocolWithCodeAndErrorInfo(t *testing.T) {
 				if c != tc.code || info.GetReason() != tc.reason || info.GetDomain() != testDomain {
 					t.Errorf("got %v %q %q, want %v %q", c, info.GetReason(), info.GetDomain(), tc.code, tc.reason)
 				}
+				if tc.reason == "forbidden" && !strings.Contains(err.Error(), "missing required scope "+testScope) {
+					t.Errorf("message does not name the scope: %v", err)
+				}
 				if strings.Contains(err.Error(), "10.1.2.3") {
 					t.Errorf("parse error reached the client: %v", err)
 				}
