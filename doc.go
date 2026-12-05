@@ -39,7 +39,7 @@
 //   - [RequestIDHeader], [RequestIDFromContext], [ContextWithRequestID]
 //   - [ValidRequestID], [NewRequestID] — the request-ID validation and generation a
 //     framework adapter's request-ID middleware needs
-//   - [ContextWithScopes], [ScopesFromContext], [HasScope]  — scope reads for handlers with no Gin context
+//   - [ContextWithScopes], [ScopesFromContext], [HasScope], [MissingScopeMessage]  — scope reads for handlers with no Gin context
 //
 // ## Error envelope
 //

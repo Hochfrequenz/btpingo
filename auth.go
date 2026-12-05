@@ -161,9 +161,11 @@ func HasScope(ctx context.Context, scope string) bool {
 // MissingScopeMessage is the client-facing message for a token that lacks
 // the required scope: "missing required scope " followed by the qualified
 // scope, e.g. "missing required scope myapp!t1234.User".
-// ginpingo.RequireScope and grpcpingo.Auth answer with it, and a huma
-// handler that refuses after [HasScope] can use it too, so every app says
-// the same thing.
+// [github.com/hochfrequenz/btpingo/ginpingo.RequireScope] and
+// [github.com/hochfrequenz/btpingo/grpcpingo.Auth] answer with it, and a
+// huma handler that refuses after [HasScope] can use it too, so every app
+// says the same thing. Pass the configured scope, never one built from
+// request input: the message echoes it to the caller.
 //
 // The scope is named so that a caller can see which one its token lacks
 // without asking the operator. That is safe: the qualified scope name is

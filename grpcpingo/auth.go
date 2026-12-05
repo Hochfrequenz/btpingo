@@ -49,7 +49,8 @@ type authInfo struct {
 // A rejected call is answered in the protocol of the request (gRPC, gRPC-Web
 // or Connect; on a streaming call the status arrives on the stream) with the
 // code and ErrorInfo of m: unauthorized for a missing or invalid token,
-// forbidden for a missing scope. Like ginpingo.AbortError, only an invalid
+// forbidden for a missing scope, with the message from
+// [btpingo.MissingScopeMessage], which names the scope. Like ginpingo.AbortError, only an invalid
 // token is logged (once, at ERROR, with the parse error, which never reaches
 // the client); a missing token and a missing scope are routine and stay
 // silent.
