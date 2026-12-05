@@ -130,7 +130,9 @@ func MaxBodySize(limit int64) gin.HandlerFunc {
 //	api.GET("/admin", ginpingo.RequireScope("myapp!t1234.Admin"), adminHandler)
 //
 // On failure, AbortError writes the typed btpingo.CodeForbidden
-// envelope. The underlying miss is NOT logged (err = nil) because 403
+// envelope with the message from [btpingo.MissingScopeMessage], which
+// names the required scope so a caller can see which one its token
+// lacks. The underlying miss is NOT logged (err = nil) because 403
 // is a routine authz decision rather than a server-side error; callers
 // that want the miss logged can wrap RequireScope and log themselves.
 func RequireScope(scope string) gin.HandlerFunc {
@@ -153,7 +155,7 @@ func RequireScope(scope string) gin.HandlerFunc {
 		scopes := btpingo.ScopesFromClaims(claims)
 		if !slices.Contains(scopes, scope) {
 			AbortError(c, http.StatusForbidden, btpingo.CodeForbidden,
-				"missing required scope", nil)
+				btpingo.MissingScopeMessage(scope), nil)
 			return
 		}
 		c.Next()

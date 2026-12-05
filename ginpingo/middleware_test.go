@@ -231,6 +231,9 @@ func Test_RequireScope_RejectsMissingScope(t *testing.T) {
 	var env btpingo.ErrorEnvelope
 	then.AssertThat(t, json.Unmarshal(w.Body.Bytes(), &env), is.Nil())
 	then.AssertThat(t, env.Error.Code, is.EqualTo(btpingo.CodeForbidden))
+	// The message names the scope the token lacks, so the caller can fix
+	// its token without asking the operator.
+	then.AssertThat(t, env.Error.Message, is.EqualTo("missing required scope Admin"))
 }
 
 // Test_RequireScope_RejectsPartialMatch pins the strict-equality rule:

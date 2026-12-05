@@ -91,7 +91,7 @@ func Auth(v TokenParser, scope string, m Mapper, opts ...AuthOption) func(http.H
 		}
 		scoped := btpingo.ContextWithScopes(ctx, btpingo.ScopesFromClaims(claims))
 		if !btpingo.HasScope(scoped, scope) {
-			return nil, m.Error(btpingo.CodeForbidden, "missing required scope")
+			return nil, m.Error(btpingo.CodeForbidden, btpingo.MissingScopeMessage(scope))
 		}
 		return authInfo{raw: raw, claims: claims}, nil
 	})
