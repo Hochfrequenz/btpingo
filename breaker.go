@@ -75,7 +75,9 @@ import (
 // after a verifier that ran into the breaker's own call timeout (not its
 // caller's deadline), other calls fail with [ErrLogonUnverified] for
 // the same gap rather than queue up behind successive verifiers that
-// each wait for the full timeout.
+// each wait for the full timeout. [WithBreakerStrictStartup] widens the
+// exception to every verifier that learned nothing; see there for the
+// trade-off.
 //
 // Under [DefaultVerdict] only a 2xx or a 401 ends UNVERIFIED: an app
 // whose first answers are mostly other statuses stays serialised (one
@@ -122,6 +124,9 @@ import (
 // probe recurs every min(interval, BreakerProbeRetryCap); while UNVERIFIED the
 // next waiting call becomes the verifier at once (after the breaker's
 // own timeout: after the gap), so lost answers are not bounded by time.
+// With [WithBreakerStrictStartup] every verifier that learned nothing is
+// followed by the gap, so lost answers cost at most one failed logon per
+// min(interval, BreakerProbeRetryCap) in UNVERIFIED as well as in OPEN.
 //
 // # Wiring
 //
@@ -159,6 +164,7 @@ type LogonBreaker struct {
 	now         func() time.Time
 	verdict     func(*http.Response) Verdict
 	callTimeout time.Duration
+	strict      bool // WithBreakerStrictStartup
 
 	mu    sync.Mutex
 	dests map[string]*destBreaker
@@ -191,10 +197,11 @@ const proxyRunLimit = 3
 var ErrLogonRejected = errors.New("on-premise logon rejected: calls are paused")
 
 // ErrLogonUnverified is what a [LogonBreaker] refuses calls with in the
-// short gap after an unverified call ran into the call timeout: nothing is
-// known about the logon yet, so this is an upstream failure (502), not a
-// rejection.
-var ErrLogonUnverified = errors.New("on-premise logon not verified yet: the last attempt timed out")
+// short gap after an unverified call ran into the call timeout (with
+// [WithBreakerStrictStartup]: after any unverified call that learned
+// nothing): nothing is known about the logon yet, so this is an upstream
+// failure (502), not a rejection.
+var ErrLogonUnverified = errors.New("on-premise logon not verified yet: the last attempt gave no verdict")
 
 // Verdict is what one on-premise answer says about the destination's
 // logon.
@@ -290,8 +297,8 @@ func (s BreakerState) String() string {
 type LogonGate interface {
 	// Paused returns ErrLogonRejected while calls to destName are refused
 	// (open with the probe not due or running, or latched),
-	// ErrLogonUnverified in the gap after an unverified call timed out, and
-	// nil otherwise.
+	// ErrLogonUnverified in the gap after an unverified call timed out
+	// (with WithBreakerStrictStartup: learned nothing), and nil otherwise.
 	Paused(destName string) error
 	// State reports the breaker state of destName.
 	State(destName string) BreakerState
@@ -351,6 +358,45 @@ func WithBreakerVerdict(f func(*http.Response) Verdict) BreakerOption {
 // [WithLogonBreaker], DefaultOnPremiseTimeout otherwise.
 func WithBreakerCallTimeout(d time.Duration) BreakerOption {
 	return func(b *LogonBreaker) { b.callTimeout = d }
+}
+
+// WithBreakerStrictStartup, with strict true, pauses calls after EVERY
+// verifier that learned nothing, not only after one that ran into the
+// breaker's own call timeout. "Learned nothing" is every outcome that
+// leaves the destination UNVERIFIED: an error (transport, reset,
+// authenticator, the caller's own deadline), a panic, a response the
+// verdict calls [VerdictNone] (a status it does not judge; a 2xx that a
+// guarded call could not read or decode counts only if that call
+// returns an error instead of the response), a proxy-looking 401 that
+// did not open the breaker, and a 403 with X-CSRF-Token: Required. For
+// min(interval, [BreakerProbeRetryCap]) after such a verifier, other calls
+// to that destination fail with [ErrLogonUnverified] and
+// [LogonBreaker.Paused] / [LogonBreaker.Gate] report it; then the next
+// call becomes the verifier. It changes nothing once a verdict exists.
+//
+// Why: SAP counts a rejected logon towards login/fails_to_user_lock
+// whether or not its answer reaches the app. A verifier whose 401 was
+// lost on the way back (a reset, a proxy timeout, a gateway that
+// replaced it with its own page) looks like "learned nothing", and
+// without the pause the next waiting call verifies at once: lost
+// rejections are then limited only by how fast calls arrive. With the
+// pause they cost at most one failed logon per
+// min(interval, BreakerProbeRetryCap), as the probes of an open breaker
+// already do.
+//
+// The cost: one call that learned nothing for any reason pauses every
+// call to that destination for up to a minute before the first verdict,
+// including a failure that never reached the on-prem system (a Cloud
+// Connector hiccup, a failing connectivity token fetch). In particular a
+// caller's own short deadline now opens the pause: a readiness probe that
+// gives up after 1 s while the system is slow to answer the first call
+// makes the app refuse calls for the gap. Give the first callers (and the
+// readiness probe) a deadline no shorter than the breaker's call timeout
+// ([WithBreakerCallTimeout]), or accept that a short one can pause the
+// app. The default (false) keeps the narrower rule for exactly this
+// reason.
+func WithBreakerStrictStartup(strict bool) BreakerOption {
+	return func(b *LogonBreaker) { b.strict = strict }
 }
 
 // NewLogonBreaker returns a breaker with the given options. Install it
@@ -817,9 +863,11 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 	}
 	if t.verifier {
 		d.verifying = false
-		if !d.verified && timedOut {
+		if !d.verified && (timedOut || b.strict) {
 			// Ran into the call timeout: refuse for a short gap rather than
-			// queue calls behind successive verifiers.
+			// queue calls behind successive verifiers. Strict: after any
+			// verifier that learned nothing, since its logon may have been
+			// rejected with the answer lost.
 			d.nextVerifier = now.Add(min(interval, BreakerProbeRetryCap))
 		}
 		close(d.wake)
