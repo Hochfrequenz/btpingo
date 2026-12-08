@@ -95,7 +95,7 @@
 // ## Logon breaker
 //
 //   - [LogonBreaker], [NewLogonBreaker], [WithLogonBreaker], [*Service.LogonBreaker]
-//   - [*LogonBreaker.Wrap], [*LogonBreaker.Guard], [*LogonBreaker.Paused], [*LogonBreaker.State]
+//   - [*LogonBreaker.Wrap], [*LogonBreaker.Guard], [*LogonBreaker.Gate], [*LogonBreaker.Paused], [*LogonBreaker.State]
 //   - [LogonGate] — what a readiness check needs
 //   - [BreakerOption], [WithBreakerInterval], [WithLatchAfter], [WithVerdict],
 //     [WithBreakerNow], [WithBreakerCallTimeout]

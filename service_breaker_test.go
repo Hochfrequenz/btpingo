@@ -170,3 +170,54 @@ func Test_Service_LogonBreaker_ServiceTimeoutStartsTheUnverifiedGap(t *testing.T
 		t.Fatalf("Paused = %v", b.Paused("D"))
 	}
 }
+
+// SAP's session-recycled 403 (X-CSRF-Token: Required) must not open the
+// breaker, even under a verdict that pauses on 403s: the re-fetch must
+// get through.
+func Test_HandlerCaller_LogonBreaker_CSRFRequiredDoesNotPause(t *testing.T) {
+	var token atomic.Value
+	token.Store("t1")
+	var posts atomic.Int32
+	b := btpingo.NewLogonBreaker(btpingo.WithVerdict(func(resp *http.Response) btpingo.Verdict {
+		if resp.StatusCode == http.StatusForbidden {
+			return btpingo.VerdictPaused
+		}
+		return btpingo.DefaultVerdict(resp)
+	}))
+	hc, err := btpingotest.NewHandlerCaller(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur, _ := token.Load().(string)
+		if r.Method == http.MethodGet {
+			w.Header().Set("X-CSRF-Token", cur)
+			return
+		}
+		posts.Add(1)
+		if r.Header.Get("X-CSRF-Token") != cur {
+			w.Header().Set("X-CSRF-Token", "Required")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}), btpingotest.WithLogonBreaker(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	post := func() int {
+		resp, err := hc.CallOnPremiseMutating(context.Background(), btpingotest.DefaultDestinationName, http.MethodPost, "/x", nil, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("mutating call: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if post() != http.StatusOK {
+		t.Fatal("first post")
+	}
+	token.Store("t2") // SAP recycled the session
+	if got := post(); got != http.StatusOK || posts.Load() != 3 {
+		t.Fatalf("status %d after %d posts: the re-fetch must not be paused", got, posts.Load())
+	}
+	if b.State(btpingotest.DefaultDestinationName) != btpingo.BreakerClosed {
+		t.Fatalf("state %v", b.State(btpingotest.DefaultDestinationName))
+	}
+}

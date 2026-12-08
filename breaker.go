@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -117,8 +118,10 @@ import (
 // logons by anyone else on the same user since its last successful
 // logon shrink the margin. The bounds count answered attempts: a probe
 // or verifier whose logon failed at SAP but whose answer was lost (a
-// timeout or a reset connection) is not seen as a rejection, and such an
-// attempt recurs every min(interval, ProbeRetryCap).
+// timeout or a reset connection) is not seen as a rejection. Such a
+// probe recurs every min(interval, ProbeRetryCap); while UNVERIFIED the
+// next waiting call becomes the verifier at once (after the breaker's
+// own timeout: after the gap), so lost answers are not bounded by time.
 //
 // # Wiring
 //
@@ -132,16 +135,18 @@ import (
 // calls: nested guards of the same breaker are detected and pass
 // through, but two breakers around one call path double-count.
 //
-// A readiness check asks [LogonBreaker.Paused] (or uses the
+// A readiness check asks [LogonBreaker.Gate] (all destinations; its
+// func() error shape fits a readiness gate option as the method value
+// b.Gate) or [LogonBreaker.Paused] (one destination; also via the
 // [LogonGate] interface) before its own cache and probe, and drops a
-// cached "ready" while it is non-nil; once a probe is due Paused is nil,
+// cached "ready" while it is non-nil; once a probe is due both are nil,
 // so the readiness call can be that probe. Handlers map
 // [ErrLogonRejected] (classified as [OnPremFailureLogonRejected] by
 // [ClassifyOnPremError]) to 503 with [CodeSAPLogonRejected]. [Retry]
 // does not repeat a refused call.
 //
-// Logging: ERROR when the breaker opens, a probe is rejected or it
-// latches; INFO when it closes again and for a proxy 401 that did not
+// Logging: ERROR when the breaker opens, a probe is rejected or refused
+// (paused), or it latches; INFO when it closes again and for a proxy 401 that did not
 // count. Credentials are never logged. A nil *LogonBreaker is valid and
 // lets every call through. Safe for concurrent use.
 type LogonBreaker struct {
@@ -326,7 +331,11 @@ func WithBreakerNow(now func() time.Time) BreakerOption {
 // backend writes it, so ICF let the request in), and return
 // [VerdictPaused] for a 403 without one. f runs before the caller sees
 // the response; it may read resp.Body only if it restores it, e.g. with
-// [PeekBody]. A nil f resets to DefaultVerdict.
+// [PeekBody]. A nil f resets to DefaultVerdict. f is not consulted for
+// a 403 carrying X-CSRF-Token: Required (SAP's routine "session
+// recycled" signal, which CallOnPremiseMutating handles with a token
+// re-fetch): that answer is always VerdictNone, so a pausing 403 rule
+// cannot open the breaker on it.
 func WithVerdict(f func(*http.Response) Verdict) BreakerOption {
 	return func(b *LogonBreaker) { b.verdict = f }
 }
@@ -424,7 +433,14 @@ func (c breakerCaller) CallOnPremise(ctx context.Context, destName, method, path
 	})
 }
 
+// breakerGuardKey marks a context as inside a guard of one breaker for
+// one destination; the value is a guardMark.
 type breakerGuardKey struct{}
+
+type guardMark struct {
+	b    *LogonBreaker
+	dest string
+}
 
 // Guard runs one on-premise call for destName through the breaker: it
 // refuses it with [ErrLogonRejected] or [ErrLogonUnverified], waits for
@@ -441,7 +457,7 @@ func (b *LogonBreaker) Guard(ctx context.Context, destName string, call func(con
 // guard is Guard with the Service's on-premise timeout as the fallback
 // call timeout.
 func (b *LogonBreaker) guard(ctx context.Context, destName string, fallback time.Duration, call func(context.Context) (*http.Response, error)) (*http.Response, error) {
-	if b == nil || ctx.Value(breakerGuardKey{}) == b {
+	if b == nil || ctx.Value(breakerGuardKey{}) == (guardMark{b, destName}) {
 		return call(ctx)
 	}
 	timeout := b.timeoutOr(fallback)
@@ -450,38 +466,58 @@ func (b *LogonBreaker) guard(ctx context.Context, destName string, fallback time
 	if err != nil {
 		return nil, err
 	}
-	callCtx := context.WithValue(ctx, breakerGuardKey{}, b)
+	callCtx := context.WithValue(ctx, breakerGuardKey{}, guardMark{b, destName})
 	cancel := context.CancelFunc(func() {})
+	ownDeadline := false // the detached deadline is the breaker's, not the caller's
 	if t.detach() {
 		dl := time.Now().Add(timeout)
+		ownDeadline = true
 		if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
-			dl = cdl
+			dl, ownDeadline = cdl, false
 		}
 		callCtx, cancel = context.WithDeadline(context.WithoutCancel(callCtx), dl)
 	}
-	verdict, status, timedOut, handedOff := VerdictNone, 0, false, false
+	var resp *http.Response
+	verdict, status, timedOut, handedOff, judged := VerdictNone, 0, false, false, false
 	// Report on every exit, a panic included (it stays VerdictNone).
 	defer func() {
+		if !judged && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close() // the verdict hook panicked
+		}
 		if !handedOff {
 			cancel()
 		}
 		d.done(ctx, b, t, verdict, status, timedOut)
 	}()
-	resp, err := call(callCtx)
+	resp, err = call(callCtx)
 	if err != nil || resp == nil {
-		// Only the breaker's own call timeout, not the caller's deadline
-		// or cancellation, nor a body or authenticator error.
-		timedOut = err != nil && ctx.Err() == nil && isTimeout(err)
+		// Only the breaker's own call timeout, not the caller's deadline,
+		// nor a body or authenticator error. Measured on the detached
+		// deadline, so a caller that hung up meanwhile does not hide it.
+		timedOut = err != nil && ownDeadline && isTimeout(err)
+		judged = true
 		return resp, err
 	}
 	status = resp.StatusCode
-	verdict = b.verdict(resp)
+	if isCSRFRequired(resp) {
+		// SAP's routine "session recycled" signal, answered after the
+		// logon; CallOnPremiseMutating re-fetches the token. Never a
+		// pause, whatever the verdict hook would say about a 403.
+		verdict = VerdictNone
+	} else {
+		verdict = b.verdict(resp)
+	}
+	judged = true
 	if t.detach() && resp.Body != nil {
 		// The detached context must live until the caller has read the body.
 		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
 		handedOff = true
 	}
 	return resp, nil
+}
+
+func isCSRFRequired(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusForbidden && strings.EqualFold(resp.Header.Get("X-CSRF-Token"), "Required")
 }
 
 func isTimeout(err error) bool {
@@ -510,6 +546,40 @@ func (b *LogonBreaker) Paused(destName string) error {
 		return nil
 	}
 	return d.paused(b.now())
+}
+
+// Gate reports whether the breaker refuses calls to ANY destination it
+// has seen: ErrLogonRejected if one is open with its probe not due (or
+// running) or latched, else ErrLogonUnverified if one is in the short
+// unverified gap, else nil, which includes "a probe is due" and "closed".
+// Its shape is func() error so it can be handed to a readiness check's
+// gate as a method value: the readiness check answers not-ready without
+// calling the on-prem system while Gate is non-nil, and once it is nil
+// its own call may be the probe. For a service with several destinations
+// whose readiness depends on one of them, gate on that destination
+// instead: func() error { return b.Paused(destName) }. A nil breaker
+// returns nil.
+func (b *LogonBreaker) Gate() error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	dests := make([]*destBreaker, 0, len(b.dests))
+	for _, d := range b.dests {
+		dests = append(dests, d)
+	}
+	b.mu.Unlock()
+	now := b.now()
+	var gap error
+	for _, d := range dests {
+		switch err := d.paused(now); {
+		case errors.Is(err, ErrLogonRejected):
+			return err
+		case err != nil:
+			gap = err
+		}
+	}
+	return gap
 }
 
 // State implements [LogonGate].
@@ -558,7 +628,7 @@ type destBreaker struct {
 	name string
 
 	mu           sync.Mutex
-	verified     bool          // a verdict (accepted or rejected) has been seen
+	verified     bool          // a verdict (accepted, rejected or paused) has been seen
 	verifying    bool          // the verifier is in flight
 	nextVerifier time.Time     // earliest next verifier after one that failed
 	wake         chan struct{} // closed when the verifier finishes
@@ -717,7 +787,8 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 			d.latched = true
 			logLine = func() {
 				slog.ErrorContext(ctx, "logon breaker latched, no more probes until restart: fix the destination credentials, unlock the user if it is locked, then restart the app",
-					"destination", dest, "status", status, "rejected_probes", n, "request_id", rid)
+					"destination", dest, "status", status, "rejected_probes", n,
+					"proxy_401_without_challenge", fallback, "request_id", rid)
 			}
 		} else {
 			d.nextProbe = now.Add(interval)

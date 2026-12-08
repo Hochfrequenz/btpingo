@@ -142,7 +142,10 @@ func WithRetry401(retry bool) HandlerCallerOption {
 
 // WithLogonBreaker routes every call through b like
 // btpingo.WithLogonBreaker: CallOnPremise, the CSRF fetch and the call of
-// CallOnPremiseMutating, with the 401 replay switched off.
+// CallOnPremiseMutating, with the 401 replay switched off. Unlike the
+// Service, the breaker's call timeout does not follow WithTimeout here:
+// it is the breaker's own (WithBreakerCallTimeout, default
+// btpingo.DefaultOnPremiseTimeout).
 func WithLogonBreaker(b *btpingo.LogonBreaker) HandlerCallerOption {
 	return func(c *HandlerCaller) { c.breaker = b }
 }

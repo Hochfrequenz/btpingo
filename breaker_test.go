@@ -939,3 +939,54 @@ func Test_Breaker_NoUnverifiedGapAfterOtherVerifierErrors(t *testing.T) {
 		r.wantState(t, btpingo.BreakerClosed)
 	})
 }
+
+func Test_Breaker_GateCoversEveryDestination(t *testing.T) {
+	gate := (*btpingo.LogonBreaker)(nil).Gate
+	if gate() != nil {
+		t.Fatal("a nil breaker's gate is open")
+	}
+	r := newRig(replies(func(n int) (*http.Response, error) {
+		if n == 2 {
+			return rejected(n)
+		}
+		return ok(n)
+	}), time.Minute)
+	gate = r.b.Gate
+	if gate() != nil {
+		t.Fatal("no destination seen yet")
+	}
+	resp, err := r.c.CallOnPremise(context.Background(), "OTHER", http.MethodGet, "/", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	_ = r.call(context.Background()) // rejected on dest: opens
+	if !errors.Is(gate(), btpingo.ErrLogonRejected) {
+		t.Fatalf("gate = %v while one destination is open", gate())
+	}
+	r.clk.advance(time.Minute)
+	if gate() != nil {
+		t.Fatal("gate must be nil once the probe is due")
+	}
+	if err := r.call(context.Background()); err != nil { // the probe closes it
+		t.Fatal(err)
+	}
+	if gate() != nil {
+		t.Fatal("closed")
+	}
+}
+
+func Test_Breaker_NestedGuardForAnotherDestinationIsGuarded(t *testing.T) {
+	r := newRig(replies(rejected), time.Minute)
+	_ = r.call(context.Background()) // opens dest
+	resp, err := r.b.Guard(context.Background(), "OTHER", func(ctx context.Context) (*http.Response, error) {
+		return r.c.CallOnPremise(ctx, dest, http.MethodGet, "/", nil, nil)
+	})
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, btpingo.ErrLogonRejected) {
+		t.Fatalf("a guard for another destination must not bypass dest's breaker: %v", err)
+	}
+	r.wantCalls(t, 1)
+}
