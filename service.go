@@ -14,6 +14,7 @@ import (
 	"github.com/hochfrequenz/btpingo/internal/limitbody"
 	"github.com/hochfrequenz/btpingo/internal/onprem"
 	"github.com/hochfrequenz/btpingo/internal/pathsuffix"
+	"github.com/hochfrequenz/btpingo/internal/sapclient"
 )
 
 // OnPremCaller is the single-method contract Gin handlers should depend
@@ -66,6 +67,10 @@ type Service struct {
 	userAgent               string
 	onPremResponseSizeLimit int64
 	noRetry401              bool
+
+	// sapClients maps a destination name to the client WithSAPClient
+	// configured for it; destinations not in the map get none.
+	sapClients map[string]string
 
 	// csrf runs the CSRF handshake of CallOnPremiseMutating.
 	csrf *onprem.CSRF
@@ -144,6 +149,8 @@ type serviceOptions struct {
 	onPremResponseSizeLimit int64
 	destinationCacheTTL     time.Duration
 	noRetry401              bool
+	sapClients              map[string]string
+	sapClientErrs           []error
 }
 
 // WithUserAgent sets the User-Agent header for outbound on-prem requests.
@@ -169,6 +176,9 @@ func WithOnPremiseTimeout(d time.Duration) ServiceOption {
 // DefaultCSRFFetchPath. Change this if your destination doesn't host
 // /sap/bc/adt/* — pass the path of any GET-capable SAP endpoint that
 // responds to `X-CSRF-Token: Fetch` with a token and a session cookie.
+// The path is shared by all destinations; with WithSAPClient, leave
+// sap-client out of it (NewService fails otherwise), the option adds
+// each destination's own client to the fetch.
 func WithCSRFFetchPath(path string) ServiceOption {
 	return func(o *serviceOptions) { o.csrfFetchPath = path }
 }
@@ -200,6 +210,63 @@ func WithDestinationCacheTTL(d time.Duration) ServiceOption {
 // and risk locking the SAP user. Body-carrying calls are never replayed.
 func WithRetry401(retry bool) ServiceOption {
 	return func(o *serviceOptions) { o.noRetry401 = !retry }
+}
+
+// ErrSAPClientConflict is returned by CallOnPremise and
+// CallOnPremiseMutating, before anything is sent, when WithSAPClient
+// configured a client for the destination and the caller supplied
+// sap-client as well, in the path's query or as a header. The
+// configured client is never silently overridden, and sap-client is
+// never sent twice. Remove it from the call; the option adds it.
+var ErrSAPClientConflict = errors.New("sap-client supplied by the caller and configured with WithSAPClient")
+
+// WithSAPClient sends sap-client=<client> as a query parameter on every
+// on-prem request this Service sends to destName: CallOnPremise,
+// CallOnPremiseMutating, the CSRF token fetch of the latter, and the
+// replay after a 401. client must be exactly three digits; it is kept
+// as text, so "010" keeps its leading zero. Repeatable, one call per
+// destination, because one Service can serve several destinations
+// whose clients differ. Configuring a different client for a
+// destination that already has one makes NewService fail.
+//
+// An ICF node logs the user on in the client named by sap-client.
+// Without it, the client fixed in the ICF service's logon data decides
+// if there is one, otherwise the system's login/system_client profile
+// parameter, which differs from system to system. A wrong client
+// answers 401 when the user does not exist there (indistinguishable
+// from a wrong password), or 200 with real data from the wrong client
+// when it does. Destinations usually carry no client, and the
+// Destination service's sap-client property is not read by this
+// library: set it here, or the system default decides. Have the
+// backend report the client it ran in (e.g. sy-mandt in a status
+// endpoint) so a consumer can verify it.
+//
+// Precedence: the configured client is the only one sent. A call to
+// destName whose path query or headers already carry sap-client (any
+// case) fails with ErrSAPClientConflict before anything is sent, and so
+// does NewService when the CSRF fetch path (WithCSRFFetchPath) carries
+// one, since that path is shared by all destinations. Destinations
+// without this option are unchanged: whatever the caller puts in the
+// path is sent as-is.
+func WithSAPClient(destName, client string) ServiceOption {
+	return func(o *serviceOptions) {
+		switch {
+		case destName == "":
+			o.sapClientErrs = append(o.sapClientErrs, errors.New("WithSAPClient: empty destination name"))
+			return
+		case !sapclient.Valid(client):
+			o.sapClientErrs = append(o.sapClientErrs, fmt.Errorf("WithSAPClient(%q): client %q is not exactly three digits", destName, client))
+			return
+		}
+		if prev, ok := o.sapClients[destName]; ok && prev != client {
+			o.sapClientErrs = append(o.sapClientErrs, fmt.Errorf("WithSAPClient(%q): client %q conflicts with %q set before", destName, client, prev))
+			return
+		}
+		if o.sapClients == nil {
+			o.sapClients = map[string]string{}
+		}
+		o.sapClients[destName] = client
+	}
 }
 
 // NewService wires a Service using the defaults listed in DefaultMgmtTimeout,
@@ -245,6 +312,13 @@ func NewService(env *Env, opts ...ServiceOption) (*Service, error) {
 	if o.onPremResponseSizeLimit <= 0 {
 		o.onPremResponseSizeLimit = DefaultOnPremResponseSizeLimit
 	}
+	if err := errors.Join(o.sapClientErrs...); err != nil {
+		return nil, err
+	}
+	if len(o.sapClients) > 0 && sapclient.InPath(o.csrfFetchPath) {
+		return nil, fmt.Errorf("%w: CSRF fetch path %q carries sap-client; drop it, WithSAPClient adds the client per destination",
+			ErrSAPClientConflict, o.csrfFetchPath)
+	}
 
 	tokens := NewTokenFetcher(nil)
 
@@ -271,6 +345,7 @@ func NewService(env *Env, opts ...ServiceOption) (*Service, error) {
 		userAgent:               o.userAgent,
 		onPremResponseSizeLimit: o.onPremResponseSizeLimit,
 		noRetry401:              o.noRetry401,
+		sapClients:              o.sapClients,
 		csrf:                    onprem.NewCSRF(o.csrfFetchPath),
 	}, nil
 }
@@ -311,6 +386,16 @@ func (s *Service) Authenticators() *AuthenticatorRegistry { return s.authenticat
 func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
 	if err := pathsuffix.Check(pathSuffix); err != nil {
 		return nil, err
+	}
+	// Add the destination's sap-client here, the one place every
+	// on-prem request passes: the CSRF fetch and the mutating call of
+	// CallOnPremiseMutating come through CallOnPremise, and the 401
+	// replay below reuses pathSuffix.
+	if client, ok := s.sapClients[destName]; ok {
+		var err error
+		if pathSuffix, err = sapclient.Apply(pathSuffix, headers, client, ErrSAPClientConflict); err != nil {
+			return nil, err
+		}
 	}
 
 	destToken, err := s.tokens.Fetch(ctx, s.env.Dest.URL, s.env.Dest.ClientID, s.env.Dest.ClientSecret)
@@ -394,6 +479,13 @@ func (s *Service) invalidateOn401(destName string) {
 // DefaultOnPremResponseSizeLimit (override via WithOnPremResponseSizeLimit);
 // a read past the cap returns ErrOnPremResponseTooLarge.
 func (s *Service) CallOnPremiseMutating(ctx context.Context, destName, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
+	// Refuse a caller-supplied sap-client before the CSRF fetch, so a
+	// call that fails anyway does not cost a logon first.
+	if client, ok := s.sapClients[destName]; ok {
+		if _, err := sapclient.Apply(pathSuffix, headers, client, ErrSAPClientConflict); err != nil {
+			return nil, err
+		}
+	}
 	return s.csrf.Do(ctx, s.CallOnPremise, destName, method, pathSuffix, headers, body)
 }
 

@@ -30,7 +30,10 @@ env, err := btpingo.LoadEnv() // VCAP_SERVICES: xsuaa, destination, connectivity
 if err != nil {
 	log.Fatal(err)
 }
-svc, err := btpingo.NewService(env, btpingo.WithUserAgent("my-service/1.0"))
+svc, err := btpingo.NewService(env,
+	btpingo.WithUserAgent("my-service/1.0"),
+	btpingo.WithSAPClient("MY_SAP_DESTINATION", "<client>"), // three digits, see below
+)
 if err != nil {
 	log.Fatal(err)
 }
@@ -44,7 +47,7 @@ r.Use(ginpingo.RequestID())
 api := r.Group("/api", ginpingo.JWT(validator))
 api.GET("/ping", func(c *gin.Context) {
 	resp, err := svc.CallOnPremise(c.Request.Context(), "MY_SAP_DESTINATION",
-		http.MethodGet, "/sap/bc/ping?sap-client=100", nil, nil)
+		http.MethodGet, "/sap/bc/ping", nil, nil)
 	if err != nil {
 		ginpingo.AbortError(c, http.StatusBadGateway, btpingo.CodeUpstreamUnreachable,
 			"on-premise system unreachable", err)
@@ -54,6 +57,12 @@ api.GET("/ping", func(c *gin.Context) {
 	c.Status(resp.StatusCode)
 })
 ```
+
+### sap-client
+
+An ICF node logs the user on in the client named by `sap-client`. Without it, the client fixed in the ICF service's logon data decides, otherwise the system's `login/system_client`, which differs from system to system. A wrong client answers 401 when the user does not exist there (it looks like a wrong password) or 200 with real data from the wrong client when it does. Destinations usually carry no client, and btpingo does not read the Destination service's `sap-client` property: set it, or the system default decides.
+
+`btpingo.WithSAPClient(destName, client)` appends `sap-client=<client>` to every on-prem request for `destName`: `CallOnPremise`, `CallOnPremiseMutating`, the CSRF fetch and the 401 replay. `client` must be exactly three digits (`NewService` fails otherwise). Repeat the option for each destination; their clients may differ. The configured client is the only one sent: a call for that destination whose path or headers already carry `sap-client` fails with `ErrSAPClientConflict` before anything is sent, and `NewService` fails when the option is set and `WithCSRFFetchPath` carries `sap-client`. Destinations without the option are unchanged. `btpingotest.WithSAPClient(client)` does the same for `HandlerCaller`. To verify the client, have the backend report the one it ran in (e.g. `sy-mandt` in a status endpoint).
 
 ### 401 handling
 
