@@ -27,6 +27,7 @@ func Test_RecommendedStatus_PerKind(t *testing.T) {
 		{btpingo.OnPremFailureCanceled, 499},
 		{btpingo.OnPremFailureTransport, 502},
 		{btpingo.OnPremFailureSAPClientConflict, 500},
+		{btpingo.OnPremFailureLogonRejected, 503},
 	}
 	for _, c := range cases {
 		t.Run(string(c.kind), func(t *testing.T) {

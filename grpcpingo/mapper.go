@@ -26,6 +26,7 @@ import (
 //	request_too_large    ResourceExhausted
 //	upstream_unreachable Unavailable
 //	internal             Internal
+//	sap_logon_rejected   Unavailable
 func DefaultCodes() map[btpingo.ErrorCode]connect.Code {
 	return map[btpingo.ErrorCode]connect.Code{
 		btpingo.CodeInvalidRequest:      connect.CodeInvalidArgument,
@@ -36,6 +37,7 @@ func DefaultCodes() map[btpingo.ErrorCode]connect.Code {
 		btpingo.CodeRequestTooLarge:     connect.CodeResourceExhausted,
 		btpingo.CodeUpstreamUnreachable: connect.CodeUnavailable,
 		btpingo.CodeInternal:            connect.CodeInternal,
+		btpingo.CodeSAPLogonRejected:    connect.CodeUnavailable,
 	}
 }
 

@@ -18,6 +18,7 @@ import "net/http"
 //	canceled                499 (client closed)        INFO
 //	transport_error         502 Bad Gateway            ERROR
 //	sap_client_conflict     500 Internal Server Error  ERROR
+//	logon_rejected          503 Service Unavailable    ERROR
 //
 // Why each row:
 //
@@ -59,6 +60,15 @@ import "net/http"
 //     in the service, not in the request and not upstream, so 500. Nothing
 //     was sent to the on-prem system.
 //
+//   - logon_rejected means a [LogonBreaker] refused the call after the
+//     on-prem system rejected the destination's logon; nothing was sent.
+//     The service cannot serve until an operator fixes the destination
+//     credentials, unlocks the user and, if the breaker latched, restarts
+//     the app, so 503, with [CodeSAPLogonRejected] rather than
+//     upstream_unreachable because the remedy is not "retry later". Log at
+//     ERROR: it needs an operator. ([ErrLogonUnverified] classifies as
+//     transport_error, 502: nothing is known about the logon yet.)
+//
 // The error code that goes in the envelope is the service's choice:
 // [CodeUpstreamUnreachable] fits both 502 rows. For 504 and 422, consumers
 // in practice define their own codes (for example "upstream_timeout" and
@@ -89,6 +99,8 @@ func RecommendedStatus(kind OnPremFailureKind) int {
 		return StatusClientClosedRequest
 	case OnPremFailureSAPClientConflict:
 		return http.StatusInternalServerError
+	case OnPremFailureLogonRejected:
+		return http.StatusServiceUnavailable
 	default:
 		// OnPremFailureDestinationNotFound, OnPremFailureTransport and
 		// any kind added later that a caller has not yet learned.

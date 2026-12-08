@@ -17,6 +17,12 @@ const (
 	CodeRequestTooLarge     ErrorCode = "request_too_large"
 	CodeUpstreamUnreachable ErrorCode = "upstream_unreachable"
 	CodeInternal            ErrorCode = "internal"
+	// CodeSAPLogonRejected answers a call a [LogonBreaker] refused
+	// ([ErrLogonRejected], [OnPremFailureLogonRejected]), with HTTP 503.
+	// Its own code rather than upstream_unreachable because the remedy
+	// differs: not "retry later" but "an operator must fix the
+	// destination and unlock the user".
+	CodeSAPLogonRejected ErrorCode = "sap_logon_rejected"
 )
 
 // ErrorEnvelope is the shape every error response takes. Keeping all

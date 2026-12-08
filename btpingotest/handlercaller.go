@@ -47,7 +47,8 @@ var (
 //     decoding, transport errors as *url.Error;
 //   - the response body is capped (default btpingo.DefaultOnPremResponseSizeLimit);
 //     reading past the cap yields btpingo.ErrOnPremResponseTooLarge;
-//   - a 401 is retried once when the call has no body;
+//   - a 401 is retried once when the call has no body (not with WithLogonBreaker);
+//   - WithLogonBreaker guards every call like btpingo.WithLogonBreaker;
 //   - CallOnPremiseMutating runs the same CSRF handshake as the Service;
 //   - with WithSAPClient, sap-client is added to every request (CSRF
 //     fetch and 401 replay included) and a caller-supplied one fails
@@ -75,6 +76,7 @@ type HandlerCaller struct {
 	fault     func(*http.Request) error
 	csrfPath  string
 	noRetry   bool
+	breaker   *btpingo.LogonBreaker
 	sapClient string
 	hasClient bool
 
@@ -149,6 +151,16 @@ func WithCSRFFetchPath(path string) HandlerCallerOption {
 // btpingo.WithRetry401 (default true).
 func WithRetry401(retry bool) HandlerCallerOption {
 	return func(c *HandlerCaller) { c.noRetry = !retry }
+}
+
+// WithLogonBreaker routes every call through b like
+// btpingo.WithLogonBreaker: CallOnPremise, the CSRF fetch and the call of
+// CallOnPremiseMutating, with the 401 replay switched off. Unlike the
+// Service, the breaker's call timeout does not follow WithTimeout here:
+// it is the breaker's own (WithBreakerCallTimeout, default
+// btpingo.DefaultOnPremiseTimeout).
+func WithLogonBreaker(b *btpingo.LogonBreaker) HandlerCallerOption {
+	return func(c *HandlerCaller) { c.breaker = b }
 }
 
 // WithSAPClient adds sap-client=<client> to every request, like
@@ -238,13 +250,16 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 			return nil, err
 		}
 	}
-	resp, err := c.callOnce(ctx, method, pathSuffix, headers, body)
+	// The sap-client check runs before the breaker, like the Service's.
+	resp, err := c.breaker.Guard(ctx, destName, func(ctx context.Context) (*http.Response, error) {
+		return c.callOnce(ctx, method, pathSuffix, headers, body)
+	})
 	if err != nil {
 		return nil, err
 	}
 	// Same retry decision as Service: one more attempt on 401 when the
-	// caller handed over no body.
-	if !c.noRetry && onprem.Retry401(resp.StatusCode, body) {
+	// caller handed over no body, never with a logon breaker.
+	if !c.noRetry && c.breaker == nil && onprem.Retry401(resp.StatusCode, body) {
 		_ = resp.Body.Close()
 		return c.callOnce(ctx, method, pathSuffix, headers, nil)
 	}

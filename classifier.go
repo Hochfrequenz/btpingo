@@ -23,6 +23,12 @@ const (
 	OnPremFailureCanceled            OnPremFailureKind = "canceled"
 	OnPremFailureTransport           OnPremFailureKind = "transport_error"
 	OnPremFailureSAPClientConflict   OnPremFailureKind = "sap_client_conflict"
+	// OnPremFailureLogonRejected: a [LogonBreaker] refused the call
+	// ([ErrLogonRejected]); nothing reached the on-prem system. Answer 503
+	// with [CodeSAPLogonRejected]: the remedy is an operator fixing the
+	// destination credentials, unlocking the user and, if the breaker
+	// latched, restarting the app, not a client retry.
+	OnPremFailureLogonRejected OnPremFailureKind = "logon_rejected"
 )
 
 // ClassifyOnPremError maps an error from [Service.CallOnPremise] or
@@ -35,6 +41,7 @@ const (
 //
 // Recognised branches (in priority order):
 //
+//   - errors.Is(err, [ErrLogonRejected])           → ([OnPremFailureLogonRejected],       "on-premise logon rejected; calls are paused until an operator fixes the destination")
 //   - errors.Is(err, [ErrDestinationNotFound])     → ([OnPremFailureDestinationNotFound], "destination not found")
 //   - errors.Is(err, [ErrOnPremResponseTooLarge])  → ([OnPremFailureResponseTooLarge],    "on-premise response exceeded configured size limit")
 //   - errors.Is(err, [ErrSAPClientConflict])       → ([OnPremFailureSAPClientConflict],   "sap-client supplied twice")
@@ -55,6 +62,8 @@ func ClassifyOnPremError(err error) (OnPremFailureKind, string) {
 		return "", ""
 	}
 	switch {
+	case errors.Is(err, ErrLogonRejected):
+		return OnPremFailureLogonRejected, "on-premise logon rejected; calls are paused until an operator fixes the destination"
 	case errors.Is(err, ErrDestinationNotFound):
 		return OnPremFailureDestinationNotFound, "destination not found"
 	case errors.Is(err, ErrOnPremResponseTooLarge):

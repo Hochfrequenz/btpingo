@@ -47,7 +47,7 @@
 //   - [ErrorEnvelope], [ErrorDetail], [ErrorCode]
 //   - [CodeInvalidRequest], [CodeUnauthorized], [CodeForbidden],
 //     [CodeNotFound], [CodeMethodNotAllowed], [CodeRequestTooLarge],
-//     [CodeUpstreamUnreachable], [CodeInternal]
+//     [CodeUpstreamUnreachable], [CodeInternal], [CodeSAPLogonRejected]
 //   - writers: github.com/hochfrequenz/btpingo/ginpingo.AbortError for gin,
 //     github.com/hochfrequenz/btpingo/humapingo for huma (its own
 //     validation errors included)
@@ -108,6 +108,17 @@
 //   - [OnPremNon2xxDetail] — stable detail string for the non-2xx-from-SAP path
 //   - [IsClientGone], [StatusClientClosedRequest] — a Canceled error from a
 //     client that disconnected, which is not an error to log or a 5xx to count
+//
+// ## Logon breaker
+//
+//   - [LogonBreaker], [NewLogonBreaker], [WithLogonBreaker], [*Service.LogonBreaker]
+//   - [*LogonBreaker.Wrap], [*LogonBreaker.Guard], [*LogonBreaker.Gate], [*LogonBreaker.Paused], [*LogonBreaker.State]
+//   - [LogonGate] — what a readiness check needs
+//   - [BreakerOption], [WithBreakerInterval], [WithLatchAfter], [WithVerdict],
+//     [WithBreakerNow], [WithBreakerCallTimeout]
+//   - [Verdict], [DefaultVerdict], [PeekBody], [BreakerState]
+//   - [ErrLogonRejected], [ErrLogonUnverified], [OnPremFailureLogonRejected], [CodeSAPLogonRejected]
+//   - [DefaultBreakerInterval], [DefaultLatchAfter], [ProbeRetryCap]
 //
 // # Conservative retries
 //

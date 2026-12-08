@@ -70,6 +70,33 @@ On a 401, `CallOnPremise` drops the cached connectivity token and destination. A
 
 `btpingo.Origin401(resp)` tells where a 401 came from, from the headers alone: `Origin401OnPrem` if the response has a `WWW-Authenticate` challenge (the ICF node rejected the credentials), `Origin401Proxy` if it has none (most likely the connectivity proxy rejected btpingo's bearer token, which self-heals), `Origin401None` for any other status. This is a heuristic: it relies on RFC 9110 requiring a challenge on an origin server's 401, and an on-prem system that omits it is reported as `Origin401Proxy`. The proxy's actual answer has not been verified against a live system and must be checked before relying on it; 407 and 403 are not classified. Call `Origin401` on the response before reading or dropping it. Act on a rejected logon (e.g. open a circuit breaker) only on `Origin401OnPrem`.
 
+### Logon breaker (Basic-auth destinations)
+
+With a `BasicAuthentication` destination, ICF checks the technical user's password on every request, and SAP locks the user after `login/fails_to_user_lock` failed logons. The value is set per system (RZ11, and the user's security policy if one is assigned); SAP's documented default is **5** (permissible 1-99), and the counter is reset only by a successful logon, not by time. So after a wrong or rotated password, every call and every readiness probe brings the user closer to the lock.
+
+`btpingo.NewLogonBreaker()` stops calling. Install it with `btpingo.WithLogonBreaker(b)`: every on-prem attempt of the Service then goes through it, including the CSRF token fetch and the call of `CallOnPremiseMutating`, and the 401 replay is switched off (it would cost a second failed logon). `b.Wrap(caller)` decorates any other `OnPremCaller` (`CallOnPremise` only; switch off its own replay). `btpingotest.WithLogonBreaker(b)` does the same for `HandlerCaller`.
+
+States per destination: **unverified** (start; one call at a time until the first verdict, so a burst cannot lock the user before the breaker reacts), **closed**, **open** (after a rejected logon; calls fail fast with `ErrLogonRejected`, one probe per interval, default 15 min; an accepted probe closes it) and **latched** (after `WithLatchAfter` consecutive rejected probes, default **1**: no probe until restart). Three 401s without a challenge in a row also open it, and one on the probe of an open breaker counts as a rejected probe, in case something strips the challenge. A probe or verifier that learns nothing is not a verdict; the next probe follows after `min(interval, 1m)`. The probe is not cancelled by a client that hangs up.
+
+How an answer is read is a `Verdict`: by default a 2xx is accepted, a 401 is rejected (`Origin401` proxy: counted only as above), everything else, 403 included, teaches nothing. btpingo cannot tell an application's own 403 from a deactivated node's, so `WithVerdict` lets a product accept any answer carrying its backend's own error body and return `VerdictPaused` for a 403 without one; a pause stops calls like a rejection but never counts towards the latch. `PeekBody` reads an error body without consuming it. A 403 with `X-CSRF-Token: Required` (SAP's routine session-recycled signal) never reaches the hook and never pauses.
+
+Measured on SAP_BASIS 750 and 816 (raw HTTP Basic calls to an ICF node, no Cloud Connector):
+
+| Cause | Answer |
+|---|---|
+| Wrong password, locked user, unknown client (on 816 also an initial password) | 401, `WWW-Authenticate: Basic realm=...` |
+| Missing or wrong `S_ICF` authorization, on a node with an authorization value | 500 with an HTML page, not 403 |
+| Inactive ICF node (measured separately, on 750) | 403 without body |
+| Valid user without any roles | 200 |
+
+What the connectivity proxy sends when it rejects btpingo's own bearer has not been measured.
+
+**Bounds on failed logons per process start and per app instance** (every instance and every restart has its own budget), with latch L: from startup **1 + L**, or **3 + L** if the challenge is stripped; after a successful logon **N + L** (N = calls in flight when the password went bad), or **3N + L** with stripped challenges, which depend on concurrency and cannot be guaranteed. With the default L = 1 and SAP's default of 5: 2 from startup, 4 with stripped challenges, and N <= 3 mid-traffic stay below it, but a second restart with the same wrong password locks the user. L = 2 reaches 5 on the stripped-challenge path; L >= 3 locks the user from startup. Keep 1 + L (and 3 + L) below the system's value, and fix the destination before restarting. The bounds count answered attempts: a logon that failed at SAP but whose answer was lost (timeout, reset) is not seen as a rejection.
+
+Handlers map `ErrLogonRejected` (`ClassifyOnPremError` kind `logon_rejected`) to **503** with code `sap_logon_rejected` (`CodeSAPLogonRejected`): the remedy is an operator fixing the destination, unlocking the user and, if latched, restarting the app. `ginpingo.ProxyHandler` does this; `btpingo.RecommendedStatus` returns 503 for that kind; in a huma handler return `humapingo.Error(ctx, http.StatusServiceUnavailable, btpingo.CodeSAPLogonRejected, "...")` when `errors.Is(err, btpingo.ErrLogonRejected)`. `Retry` does not repeat a refused call. A readiness check gates on `b.Gate` (a `func() error`: non-nil while any destination is paused) or `b.Paused(dest)` for one destination (the `LogonGate` interface; `svc.LogonBreaker()` returns the installed breaker, and a nil one never pauses) before its cache and its own probe, and drops a cached "ready" while it is non-nil; once a probe is due it is nil, so the readiness call can be the probe.
+
+With the readiness handler (never as the CF `health-check-type` endpoint: an open breaker would turn into a restart loop, and each restart spends a fresh 1 + L): `btpingo.NewReadiness(probe, btpingo.WithGate(b.Gate))` answers "not ready" without running the probe while the breaker refuses calls, and once a probe is due its own probe call becomes the breaker's probe (an accepted answer closes the breaker). With `WithSAPClient`, the sap-client conflict check runs before the breaker, so a caller bug never counts as a logon attempt, and every attempt the breaker guards (verifier, probe, CSRF fetch) carries the configured client.
+
 ### Gone clients
 
 A client that disconnects cancels the request context, and the on-prem call returns an error wrapping `context.Canceled`. `btpingo.IsClientGone(ctx, err)` reports this: `err` wraps `context.Canceled` and the request's own `ctx` is cancelled. A `Canceled` while the request is still alive (an upstream, or a shared call whose leader's client left) is not "gone", and `context.DeadlineExceeded` never is. `ginpingo.AbortError` applies it: for a gone client it logs one INFO `client disconnected` line instead of an ERROR, records status 499 (`btpingo.StatusClientClosedRequest`) for the access log and writes no body. huma handlers call `IsClientGone` themselves.
@@ -177,7 +204,7 @@ ready := btpingo.NewReadiness(func(ctx context.Context) error {
         return fmt.Errorf("status %d", resp.StatusCode)
     }
     return nil
-}, btpingo.WithGate(breakerGate)) // optional; breakerGate is a func() error
+}, btpingo.WithGate(breaker.Gate)) // optional; any func() error, e.g. a LogonBreaker's Gate
 mux.Handle("/readyz", ready)                 // net/http
 r.GET("/readyz", gin.WrapH(ready))           // gin, outside the JWT group
 r.HEAD("/readyz", gin.WrapH(ready))
