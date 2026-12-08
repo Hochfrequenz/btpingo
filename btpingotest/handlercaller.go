@@ -227,8 +227,7 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 		return nil, fmt.Errorf("destination lookup: %w", fmt.Errorf("%w: %q", btpingo.ErrDestinationNotFound, destName))
 	}
 	if c.hasClient {
-		var err error
-		if pathSuffix, err = sapclient.Apply(pathSuffix, headers, c.sapClient, btpingo.ErrSAPClientConflict); err != nil {
+		if err := sapclient.Check(pathSuffix, headers, btpingo.ErrSAPClientConflict); err != nil {
 			return nil, err
 		}
 	}
@@ -252,7 +251,7 @@ func (c *HandlerCaller) CallOnPremiseMutating(ctx context.Context, destName, met
 	// Like the Service, only the destination the client is configured
 	// for is checked; an unknown name fails as not found further down.
 	if c.hasClient && destName == c.dest {
-		if _, err := sapclient.Apply(pathSuffix, headers, c.sapClient, btpingo.ErrSAPClientConflict); err != nil {
+		if err := sapclient.Check(pathSuffix, headers, btpingo.ErrSAPClientConflict); err != nil {
 			return nil, err
 		}
 	}
@@ -262,13 +261,13 @@ func (c *HandlerCaller) CallOnPremiseMutating(ctx context.Context, destName, met
 func (c *HandlerCaller) callOnce(ctx context.Context, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
 	target := c.base
 	if pathSuffix != "" {
-		// A suffix that is only a query ("?a=1", e.g. an empty path
-		// after WithSAPClient appended sap-client) attaches to the
-		// destination URL itself, without inserting a "/".
-		if !strings.HasPrefix(pathSuffix, "/") && !strings.HasPrefix(pathSuffix, "?") {
+		if !strings.HasPrefix(pathSuffix, "/") {
 			pathSuffix = "/" + pathSuffix
 		}
 		target += pathSuffix
+	}
+	if c.hasClient {
+		target = sapclient.Append(target, c.sapClient)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, body)
 	if err != nil {

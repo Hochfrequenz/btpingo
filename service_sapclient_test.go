@@ -104,22 +104,37 @@ func Test_Service_WithSAPClient_PlainPathAndQueryGetExactlyOne(t *testing.T) {
 	then.AssertThat(t, got[2].path, is.EqualTo("/")) // net/http sends "/" for an empty path
 }
 
-// An empty path asks for the destination URL itself; the appended
-// sap-client must not turn ".../X_SRV" into ".../X_SRV/".
-func Test_Service_WithSAPClient_EmptyPathKeepsDestinationPath(t *testing.T) {
-	s := newSAPClientStackAt(t, "http://sap.example:8000/sap/opu/odata/sap/X_SRV")
-	svc, err := btpingo.NewService(s.Env, btpingo.WithSAPClient("D", "010"))
-	then.AssertThat(t, err, is.Nil())
+// The option changes only the query, never the path: an empty suffix
+// still asks for the destination URL itself (not ".../X_SRV/"), and a
+// query-only suffix is joined exactly as without the option.
+func Test_Service_WithSAPClient_PathJoiningUnchanged(t *testing.T) {
+	const destURL = "http://sap.example:8000/sap/opu/odata/sap/X_SRV"
+	for _, withClient := range []bool{false, true} {
+		s := newSAPClientStackAt(t, destURL)
+		var opts []btpingo.ServiceOption
+		if withClient {
+			opts = append(opts, btpingo.WithSAPClient("D", "010"))
+		}
+		svc, err := btpingo.NewService(s.Env, opts...)
+		then.AssertThat(t, err, is.Nil())
 
-	callOK(t, svc, "D", http.MethodGet, "")
-	callOK(t, svc, "D", http.MethodGet, "/$metadata")
+		callOK(t, svc, "D", http.MethodGet, "")
+		callOK(t, svc, "D", http.MethodGet, "/$metadata")
+		callOK(t, svc, "D", http.MethodGet, "?a=1")
 
-	got := s.requests()
-	then.AssertThat(t, len(got), is.EqualTo(2))
-	then.AssertThat(t, got[0].path, is.EqualTo("/sap/opu/odata/sap/X_SRV"))
-	then.AssertThat(t, got[1].path, is.EqualTo("/sap/opu/odata/sap/X_SRV/$metadata"))
-	for _, r := range got {
-		then.AssertThat(t, r.query["sap-client"], is.EqualTo([]string{"010"}))
+		got := s.requests()
+		then.AssertThat(t, len(got), is.EqualTo(3))
+		then.AssertThat(t, got[0].path, is.EqualTo("/sap/opu/odata/sap/X_SRV"))
+		then.AssertThat(t, got[1].path, is.EqualTo("/sap/opu/odata/sap/X_SRV/$metadata"))
+		then.AssertThat(t, got[2].path, is.EqualTo("/sap/opu/odata/sap/X_SRV/"))
+		then.AssertThat(t, got[2].query.Get("a"), is.EqualTo("1"))
+		for _, r := range got {
+			if withClient {
+				then.AssertThat(t, r.query["sap-client"], is.EqualTo([]string{"010"}))
+			} else {
+				then.AssertThat(t, r.query["sap-client"] == nil, is.True())
+			}
+		}
 	}
 }
 

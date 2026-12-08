@@ -79,6 +79,22 @@ func Test_HandlerCaller_WithSAPClient(t *testing.T) {
 	then.AssertThat(t, errors.Is(err, btpingo.ErrDestinationNotFound), is.True())
 }
 
+// A second caller with another client: a fake that ignored the
+// configured value and sent a constant would pass the test above.
+func Test_HandlerCaller_WithSAPClient_SendsTheConfiguredValue(t *testing.T) {
+	rec := &clientRecorder{}
+	c := newCaller(t, rec, btpingotest.WithSAPClient("020"), btpingotest.WithCSRFFetchPath("/fetch"))
+	resp, err := c.CallOnPremise(context.Background(), "SAP", http.MethodGet, "/x", nil, nil)
+	then.AssertThat(t, err, is.Nil())
+	_ = resp.Body.Close()
+	resp, err = c.CallOnPremiseMutating(context.Background(), "SAP", http.MethodPost, "/w", nil, nil)
+	then.AssertThat(t, err, is.Nil())
+	_ = resp.Body.Close()
+	then.AssertThat(t, rec.requests(), is.EqualTo([]string{
+		"GET /x sap-client=020", "GET /fetch sap-client=020", "POST /w sap-client=020",
+	}))
+}
+
 func Test_HandlerCaller_WithSAPClient_RejectsInvalidConfiguration(t *testing.T) {
 	for _, client := range []string{"", "10", "0100", "a10"} {
 		_, err := btpingotest.NewHandlerCaller(http.NotFoundHandler(), btpingotest.WithSAPClient(client))

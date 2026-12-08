@@ -228,7 +228,9 @@ var ErrSAPClientConflict = errors.New("sap-client supplied by the caller and con
 // as text, so "010" keeps its leading zero. Repeatable, one call per
 // destination, because one Service can serve several destinations
 // whose clients differ. Configuring a different client for a
-// destination that already has one makes NewService fail.
+// destination that already has one makes NewService fail. destName
+// must match the name passed to CallOnPremise exactly; a call to any
+// other name gets no client and no error.
 //
 // An ICF node logs the user on in the client named by sap-client.
 // Without it, the client fixed in the ICF service's logon data decides
@@ -388,13 +390,13 @@ func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffi
 	if err := pathsuffix.Check(pathSuffix); err != nil {
 		return nil, err
 	}
-	// Add the destination's sap-client here, the one place every
+	// The destination's sap-client is handled here, the one place every
 	// on-prem request passes: the CSRF fetch and the mutating call of
 	// CallOnPremiseMutating come through CallOnPremise, and the 401
-	// replay below reuses pathSuffix.
-	if client, ok := s.sapClients[destName]; ok {
-		var err error
-		if pathSuffix, err = sapclient.Apply(pathSuffix, headers, client, ErrSAPClientConflict); err != nil {
+	// replay below goes through callOnce with the same client.
+	client, ok := s.sapClients[destName]
+	if ok {
+		if err := sapclient.Check(pathSuffix, headers, ErrSAPClientConflict); err != nil {
 			return nil, err
 		}
 	}
@@ -408,7 +410,7 @@ func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffi
 		return nil, fmt.Errorf("destination lookup: %w", err)
 	}
 
-	resp, err := s.callOnce(ctx, dest, method, pathSuffix, headers, body)
+	resp, err := s.callOnce(ctx, dest, method, pathSuffix, client, headers, body)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +434,7 @@ func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffi
 		if err != nil {
 			return nil, fmt.Errorf("destination lookup: %w", err)
 		}
-		resp, err = s.callOnce(ctx, dest, method, pathSuffix, headers, nil)
+		resp, err = s.callOnce(ctx, dest, method, pathSuffix, client, headers, nil)
 		// The retry's lookup refilled both caches. If the retry is
 		// rejected too, those values are known bad: drop them again so
 		// they are not served to the next call. No further retry.
@@ -482,15 +484,18 @@ func (s *Service) invalidateOn401(destName string) {
 func (s *Service) CallOnPremiseMutating(ctx context.Context, destName, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
 	// Refuse a caller-supplied sap-client before the CSRF fetch, so a
 	// call that fails anyway does not cost a logon first.
-	if client, ok := s.sapClients[destName]; ok {
-		if _, err := sapclient.Apply(pathSuffix, headers, client, ErrSAPClientConflict); err != nil {
+	if _, ok := s.sapClients[destName]; ok {
+		if err := sapclient.Check(pathSuffix, headers, ErrSAPClientConflict); err != nil {
 			return nil, err
 		}
 	}
 	return s.csrf.Do(ctx, s.CallOnPremise, destName, method, pathSuffix, headers, body)
 }
 
-func (s *Service) callOnce(ctx context.Context, dest *Destination, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
+// callOnce sends one request. sapClient, when not empty, is appended as
+// sap-client to the query of the joined URL, so an empty pathSuffix
+// still asks for the destination URL itself.
+func (s *Service) callOnce(ctx context.Context, dest *Destination, method, pathSuffix, sapClient string, headers http.Header, body io.Reader) (*http.Response, error) {
 	// Parse the destination base URL up front so we can pin the request's
 	// scheme+host below. dest.URL comes from the SAP Destination service
 	// (operator-configured, trusted); pathSuffix is user-influenced and
@@ -505,13 +510,13 @@ func (s *Service) callOnce(ctx context.Context, dest *Destination, method, pathS
 	}
 	target := base.String()
 	if pathSuffix != "" {
-		// A suffix that is only a query ("?a=1", e.g. an empty path
-		// after WithSAPClient appended sap-client) attaches to the
-		// destination URL itself, without inserting a "/".
-		if !strings.HasPrefix(pathSuffix, "/") && !strings.HasPrefix(pathSuffix, "?") {
+		if !strings.HasPrefix(pathSuffix, "/") {
 			pathSuffix = "/" + pathSuffix
 		}
 		target += pathSuffix
+	}
+	if sapClient != "" {
+		target = sapclient.Append(target, sapClient)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, target, body)

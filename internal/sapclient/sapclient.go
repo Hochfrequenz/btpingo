@@ -74,17 +74,16 @@ func Append(path, client string) string {
 	return path
 }
 
-// Apply returns path with sap-client=client appended. It refuses,
-// wrapping errConflict, when the caller already supplied a sap-client,
-// in the path's query or as a header: a second value would either be
-// sent twice or override the configured one, and which one the ICF
-// node then uses is not something a caller should have to know.
-func Apply(path string, headers http.Header, client string, errConflict error) (string, error) {
+// Check refuses, wrapping errConflict, a call whose path query or
+// headers already carry sap-client: a second value would either be sent
+// twice or override the configured one, and which one the ICF node then
+// uses is not something a caller should have to know.
+func Check(path string, headers http.Header, errConflict error) error {
 	if InPath(path) {
-		return "", fmt.Errorf("%w: path %q already carries %s", errConflict, path, Param)
+		return fmt.Errorf("%w: path %q already carries %s", errConflict, path, Param)
 	}
 	if InHeaders(headers) {
-		return "", fmt.Errorf("%w: a %s header was supplied", errConflict, Param)
+		return fmt.Errorf("%w: a %s header was supplied", errConflict, Param)
 	}
-	return Append(path, client), nil
+	return nil
 }

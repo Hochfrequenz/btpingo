@@ -53,22 +53,21 @@ func TestInPath(t *testing.T) {
 	}
 }
 
-func TestApply(t *testing.T) {
+func TestCheck(t *testing.T) {
 	errConflict := errors.New("conflict")
 
-	got, err := Apply("/x?a=1", http.Header{"Accept": {"*/*"}}, "001", errConflict)
-	if err != nil || got != "/x?a=1&sap-client=001" {
-		t.Fatalf("Apply = %q, %v", got, err)
+	if err := Check("/x?a=1", http.Header{"Accept": {"*/*"}}, errConflict); err != nil {
+		t.Fatalf("Check = %v", err)
 	}
-	if _, err := Apply("/x?sap-client=002", nil, "001", errConflict); !errors.Is(err, errConflict) {
+	if err := Check("/x?sap-client=002", nil, errConflict); !errors.Is(err, errConflict) {
 		t.Errorf("path with sap-client: err = %v, want errConflict", err)
 	}
 	// A header map built as a literal keeps its non-canonical key.
-	if _, err := Apply("/x", http.Header{"Sap-Client": nil}, "001", errConflict); err != nil {
+	if err := Check("/x", http.Header{"Sap-Client": nil}, errConflict); err != nil {
 		t.Errorf("header without values: err = %v, want nil", err)
 	}
 	for _, h := range []http.Header{{"sap-client": {"002"}}, {"Sap-Client": {"002"}}} {
-		if _, err := Apply("/x", h, "001", errConflict); !errors.Is(err, errConflict) {
+		if err := Check("/x", h, errConflict); !errors.Is(err, errConflict) {
 			t.Errorf("header %v: err = %v, want errConflict", h, err)
 		}
 	}
