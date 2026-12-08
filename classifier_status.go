@@ -2,13 +2,6 @@ package btpingo
 
 import "net/http"
 
-// StatusClientClosedRequest is the non-standard 499 "client closed
-// request" status (introduced by nginx and widely understood by access-log
-// tooling). [RecommendedStatus] returns it for [OnPremFailureCanceled]:
-// the caller has gone away, so no client reads the status, and 499 keeps
-// the event out of 5xx counts in access logs and alerting.
-const StatusClientClosedRequest = 499
-
 // RecommendedStatus returns the HTTP status this package recommends for an
 // on-prem failure of the given kind, as returned by [ClassifyOnPremError].
 // It is guidance, not enforcement: nothing in this package calls it, and a
@@ -61,11 +54,11 @@ const StatusClientClosedRequest = 499
 // in practice define their own codes (for example "upstream_timeout" and
 // "response_too_large", the latter matching the kind's own wire string).
 //
-// The two INFO rows cannot be produced through
-// [github.com/hochfrequenz/btpingo/ginpingo.AbortError] as it stands: it
-// logs every non-nil error at ERROR and always writes an envelope. Until
-// it learns to tell a gone client apart, log those rows at INFO yourself
-// and pass a nil error to AbortError (or, for canceled, write nothing).
+// The canceled row ([StatusClientClosedRequest], INFO) is what
+// [github.com/hochfrequenz/btpingo/ginpingo.AbortError] already does for a
+// client that went away (see [IsClientGone]). The response_too_large row
+// is not: AbortError logs every other non-nil error at ERROR, so log that
+// one at INFO yourself and pass a nil error to AbortError.
 //
 // The non-2xx path (the on-prem system answered, with an error status) is
 // not covered here: see [OnPremNon2xxDetail].
