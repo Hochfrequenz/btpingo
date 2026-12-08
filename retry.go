@@ -68,9 +68,9 @@ func Retryable(resp *http.Response, err error) bool {
 // Order the timeouts so that the innermost fires first: the per-call
 // deadline on ctx < the service's on-premise timeout
 // ([DefaultOnPremiseTimeout] unless set with [WithOnPremiseTimeout]) < the
-// HTTP server's WriteTimeout. The caller's deadline is then reported as a timeout (and
-// not retried), instead of the client seeing a different failure for the
-// same slow call depending on which layer gave up first.
+// HTTP server's WriteTimeout. The caller's deadline is then reported as a
+// timeout (and not retried), instead of the client seeing a different
+// failure for the same slow call depending on which layer gave up first.
 //
 // HTTP 401/403 are not retried here; the service's cache/CSRF retries remain
 // responsible for those cases.
@@ -121,7 +121,10 @@ func RetryMutating(ctx context.Context, p RetryPolicy, fn func(context.Context) 
 // On the last attempt the decision is ignored and fn's error is returned
 // as-is, nil included. A fn that asks for a retry should therefore also
 // return a non-nil error describing the failure, so an exhausted retry is
-// not mistaken for success. Since fn owns the body, nothing is closed for
+// not mistaken for success. Whenever RetryDo returns a non-nil error, treat
+// anything fn captured as stale: after a requested retry is cut short by
+// ctx, the captured values belong to the abandoned attempt. Since fn owns
+// the body, nothing is closed for
 // it: fn must close (or hand over) every body it receives, on every attempt.
 // Each invocation must rebuild its request body, and fn must honor ctx.
 //
