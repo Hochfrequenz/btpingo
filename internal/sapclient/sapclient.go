@@ -45,11 +45,11 @@ func InPath(path string) bool {
 	return false
 }
 
-// InHeaders reports whether headers carry a sap-client header, under
-// any spelling of its name.
+// InHeaders reports whether headers carry a sap-client header with at
+// least one value, under any spelling of its name.
 func InHeaders(headers http.Header) bool {
-	for k := range headers {
-		if strings.EqualFold(k, Param) {
+	for k, vs := range headers {
+		if len(vs) > 0 && strings.EqualFold(k, Param) {
 			return true
 		}
 	}

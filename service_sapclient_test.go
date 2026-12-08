@@ -38,9 +38,14 @@ type sapClientStack struct {
 }
 
 func newSAPClientStack(t *testing.T) *sapClientStack {
+	return newSAPClientStackAt(t, "http://sap.example:8000")
+}
+
+// newSAPClientStackAt is newSAPClientStack with the destination URL destURL.
+func newSAPClientStackAt(t *testing.T, destURL string) *sapClientStack {
 	t.Helper()
 	s := &sapClientStack{BTPStack: testkit.NewBTPStack(t,
-		`{"destinationConfiguration":{"Name":"D","Type":"HTTP","URL":"http://sap.example:8000","Authentication":"NoAuthentication","ProxyType":"OnPremise"}}`)}
+		`{"destinationConfiguration":{"Name":"D","Type":"HTTP","URL":"`+destURL+`","Authentication":"NoAuthentication","ProxyType":"OnPremise"}}`)}
 	s.Proxy.Close()
 	s.Proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, err := url.Parse(r.RequestURI)
@@ -52,7 +57,7 @@ func newSAPClientStack(t *testing.T) *sapClientStack {
 		s.seen = append(s.seen, seenRequest{method: r.Method, path: u.Path, query: u.Query()})
 		s.mu.Unlock()
 		switch {
-		case u.Path == sapClientFetchPath && r.Header.Get("X-CSRF-Token") == "Fetch":
+		case u.Path == sapClientFetchPath && r.Method == http.MethodGet:
 			w.Header().Set("X-CSRF-Token", "tok")
 		case u.Path == "/unauth":
 			w.WriteHeader(http.StatusUnauthorized)
@@ -96,6 +101,26 @@ func Test_Service_WithSAPClient_PlainPathAndQueryGetExactlyOne(t *testing.T) {
 	then.AssertThat(t, got[1].path, is.EqualTo("/query"))
 	then.AssertThat(t, got[1].query.Get("a"), is.EqualTo("1"))
 	then.AssertThat(t, got[1].query.Get("b"), is.EqualTo("2"))
+	then.AssertThat(t, got[2].path, is.EqualTo("/")) // net/http sends "/" for an empty path
+}
+
+// An empty path asks for the destination URL itself; the appended
+// sap-client must not turn ".../X_SRV" into ".../X_SRV/".
+func Test_Service_WithSAPClient_EmptyPathKeepsDestinationPath(t *testing.T) {
+	s := newSAPClientStackAt(t, "http://sap.example:8000/sap/opu/odata/sap/X_SRV")
+	svc, err := btpingo.NewService(s.Env, btpingo.WithSAPClient("D", "010"))
+	then.AssertThat(t, err, is.Nil())
+
+	callOK(t, svc, "D", http.MethodGet, "")
+	callOK(t, svc, "D", http.MethodGet, "/$metadata")
+
+	got := s.requests()
+	then.AssertThat(t, len(got), is.EqualTo(2))
+	then.AssertThat(t, got[0].path, is.EqualTo("/sap/opu/odata/sap/X_SRV"))
+	then.AssertThat(t, got[1].path, is.EqualTo("/sap/opu/odata/sap/X_SRV/$metadata"))
+	for _, r := range got {
+		then.AssertThat(t, r.query["sap-client"], is.EqualTo([]string{"010"}))
+	}
 }
 
 func Test_Service_WithSAPClient_CSRFFetchAndMutatingCallCarryIt(t *testing.T) {

@@ -218,6 +218,7 @@ func WithRetry401(retry bool) ServiceOption {
 // sap-client as well, in the path's query or as a header. The
 // configured client is never silently overridden, and sap-client is
 // never sent twice. Remove it from the call; the option adds it.
+// ClassifyOnPremError reports it as OnPremFailureSAPClientConflict.
 var ErrSAPClientConflict = errors.New("sap-client supplied by the caller and configured with WithSAPClient")
 
 // WithSAPClient sends sap-client=<client> as a query parameter on every
@@ -504,7 +505,10 @@ func (s *Service) callOnce(ctx context.Context, dest *Destination, method, pathS
 	}
 	target := base.String()
 	if pathSuffix != "" {
-		if !strings.HasPrefix(pathSuffix, "/") {
+		// A suffix that is only a query ("?a=1", e.g. an empty path
+		// after WithSAPClient appended sap-client) attaches to the
+		// destination URL itself, without inserting a "/".
+		if !strings.HasPrefix(pathSuffix, "/") && !strings.HasPrefix(pathSuffix, "?") {
 			pathSuffix = "/" + pathSuffix
 		}
 		target += pathSuffix

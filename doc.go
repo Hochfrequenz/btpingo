@@ -85,7 +85,8 @@
 //
 //   - [OnPremFailureKind] — typed classifier; stable wire format
 //   - [OnPremFailureDestinationNotFound], [OnPremFailureResponseTooLarge],
-//     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport]
+//     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport],
+//     [OnPremFailureSAPClientConflict]
 //   - [ClassifyOnPremError] — (kind, detail) for huma 502 envelopes (err path)
 //   - [Origin401], [Origin401Kind] ([Origin401None], [Origin401OnPrem], [Origin401Proxy]) —
 //     where a 401 response came from (response path, heuristic)

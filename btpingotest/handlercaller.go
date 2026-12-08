@@ -223,14 +223,14 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 	if err := pathsuffix.Check(pathSuffix); err != nil {
 		return nil, err
 	}
+	if destName != c.dest {
+		return nil, fmt.Errorf("destination lookup: %w", fmt.Errorf("%w: %q", btpingo.ErrDestinationNotFound, destName))
+	}
 	if c.hasClient {
 		var err error
 		if pathSuffix, err = sapclient.Apply(pathSuffix, headers, c.sapClient, btpingo.ErrSAPClientConflict); err != nil {
 			return nil, err
 		}
-	}
-	if destName != c.dest {
-		return nil, fmt.Errorf("destination lookup: %w", fmt.Errorf("%w: %q", btpingo.ErrDestinationNotFound, destName))
 	}
 	resp, err := c.callOnce(ctx, method, pathSuffix, headers, body)
 	if err != nil {
@@ -249,7 +249,9 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 // CSRF handshake as btpingo.Service (token fetch, session cookies, one
 // retry on 403 with X-CSRF-Token: Required); the logic is shared.
 func (c *HandlerCaller) CallOnPremiseMutating(ctx context.Context, destName, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
-	if c.hasClient {
+	// Like the Service, only the destination the client is configured
+	// for is checked; an unknown name fails as not found further down.
+	if c.hasClient && destName == c.dest {
 		if _, err := sapclient.Apply(pathSuffix, headers, c.sapClient, btpingo.ErrSAPClientConflict); err != nil {
 			return nil, err
 		}
@@ -260,7 +262,10 @@ func (c *HandlerCaller) CallOnPremiseMutating(ctx context.Context, destName, met
 func (c *HandlerCaller) callOnce(ctx context.Context, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
 	target := c.base
 	if pathSuffix != "" {
-		if !strings.HasPrefix(pathSuffix, "/") {
+		// A suffix that is only a query ("?a=1", e.g. an empty path
+		// after WithSAPClient appended sap-client) attaches to the
+		// destination URL itself, without inserting a "/".
+		if !strings.HasPrefix(pathSuffix, "/") && !strings.HasPrefix(pathSuffix, "?") {
 			pathSuffix = "/" + pathSuffix
 		}
 		target += pathSuffix

@@ -24,10 +24,10 @@ type clientRecorder struct {
 
 func (rec *clientRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec.mu.Lock()
-	rec.seen = append(rec.seen, r.Method+" "+r.URL.Path+" "+strings.Join(r.URL.Query()["sap-client"], ","))
+	rec.seen = append(rec.seen, r.Method+" "+r.URL.Path+" "+r.URL.RawQuery)
 	rec.mu.Unlock()
 	switch {
-	case r.URL.Path == "/fetch" && r.Header.Get("X-CSRF-Token") == "Fetch":
+	case r.URL.Path == "/fetch" && r.Method == http.MethodGet:
 		w.Header().Set("X-CSRF-Token", "tok")
 	case r.URL.Path == "/unauth":
 		w.WriteHeader(http.StatusUnauthorized)
@@ -55,12 +55,12 @@ func Test_HandlerCaller_WithSAPClient(t *testing.T) {
 	_ = resp.Body.Close()
 
 	then.AssertThat(t, rec.requests(), is.EqualTo([]string{
-		"GET /plain 010",
-		"GET /query 010",
-		"GET /unauth 010", // the call
-		"GET /unauth 010", // and its replay
-		"GET /fetch 010",
-		"POST /write 010",
+		"GET /plain sap-client=010",
+		"GET /query a=1&sap-client=010",
+		"GET /unauth sap-client=010", // the call
+		"GET /unauth sap-client=010", // and its replay
+		"GET /fetch sap-client=010",
+		"POST /write sap-client=010",
 	}))
 
 	// A caller-supplied client is refused before anything is sent.
@@ -70,6 +70,13 @@ func Test_HandlerCaller_WithSAPClient(t *testing.T) {
 	_, err = c.CallOnPremiseMutating(ctx, "SAP", http.MethodPost, "/x", http.Header{"sap-client": {"020"}}, nil)
 	then.AssertThat(t, errors.Is(err, btpingo.ErrSAPClientConflict), is.True())
 	then.AssertThat(t, len(rec.requests()), is.EqualTo(n))
+
+	// An unknown destination fails as not found, as with the Service,
+	// whose option is per destination.
+	_, err = c.CallOnPremise(ctx, "OTHER", http.MethodGet, "/x?sap-client=020", nil, nil)
+	then.AssertThat(t, errors.Is(err, btpingo.ErrDestinationNotFound), is.True())
+	_, err = c.CallOnPremiseMutating(ctx, "OTHER", http.MethodPost, "/x?sap-client=020", nil, nil)
+	then.AssertThat(t, errors.Is(err, btpingo.ErrDestinationNotFound), is.True())
 }
 
 func Test_HandlerCaller_WithSAPClient_RejectsInvalidConfiguration(t *testing.T) {
@@ -88,5 +95,5 @@ func Test_HandlerCaller_WithoutSAPClientSendsPathAsIs(t *testing.T) {
 	resp, err := c.CallOnPremise(context.Background(), "SAP", http.MethodGet, "/x?sap-client=030", nil, nil)
 	then.AssertThat(t, err, is.Nil())
 	_ = resp.Body.Close()
-	then.AssertThat(t, rec.requests(), is.EqualTo([]string{"GET /x 030"}))
+	then.AssertThat(t, rec.requests(), is.EqualTo([]string{"GET /x sap-client=030"}))
 }

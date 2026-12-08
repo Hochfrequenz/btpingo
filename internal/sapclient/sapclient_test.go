@@ -64,6 +64,9 @@ func TestApply(t *testing.T) {
 		t.Errorf("path with sap-client: err = %v, want errConflict", err)
 	}
 	// A header map built as a literal keeps its non-canonical key.
+	if _, err := Apply("/x", http.Header{"Sap-Client": nil}, "001", errConflict); err != nil {
+		t.Errorf("header without values: err = %v, want nil", err)
+	}
 	for _, h := range []http.Header{{"sap-client": {"002"}}, {"Sap-Client": {"002"}}} {
 		if _, err := Apply("/x", h, "001", errConflict); !errors.Is(err, errConflict) {
 			t.Errorf("header %v: err = %v, want errConflict", h, err)
