@@ -125,7 +125,8 @@
 //
 // [Retry] wraps read-only calls with [RetryPolicy]: by default, at most two
 // attempts separated by a jittered 100–200ms wait. [Retryable] permits only
-// plain transport errors and HTTP 502/503. Timeouts and HTTP 504 are excluded
+// plain transport errors and HTTP 502/503 (for a failed CSRF token fetch,
+// the fetch's own status). Timeouts and HTTP 504 are excluded
 // because another attempt doubles latency and adds load to an already slow
 // upstream. Cancellation, missing destinations, oversized responses, a CSRF
 // token fetch ([ErrCSRFFetchFailed]) answered other than 502/503, and all

@@ -75,6 +75,7 @@ type CSRF struct {
 // errFetch is wrapped when the fetch is answered but yields no token (a
 // non-2xx status, or a 2xx without X-CSRF-Token); an error of the fetch
 // call itself is wrapped as it is, so a timeout stays a timeout.
+// errFetch must not be nil.
 func NewCSRF(fetchPath string, errFetch error) *CSRF {
 	return &CSRF{fetchPath: fetchPath, errFetch: errFetch, states: map[string]*csrfState{}}
 }

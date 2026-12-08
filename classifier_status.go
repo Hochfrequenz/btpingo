@@ -73,7 +73,7 @@ import "net/http"
 //
 //   - csrf_fetch_failed means [Service.CallOnPremiseMutating]'s token fetch
 //     was answered with a non-2xx status or without a token, so the
-//     mutating request was never sent. Like destination_not_found it is
+//     mutating request was not executed. Like destination_not_found it is
 //     a deployment problem on the upstream leg (a fetch path the node
 //     does not serve, a node that issues no token, a fetch that lands in
 //     the wrong client or is rejected with 401), which the client cannot

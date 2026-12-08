@@ -535,7 +535,9 @@ func Test_CallOnPremiseMutating_FetchWithoutAnAnswerKeepsItsKind(t *testing.T) {
 	}
 	t.Run("timeout", func(t *testing.T) {
 		release := make(chan struct{})
+		var hits atomic.Int32
 		sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
 			select {
 			case <-release:
 			case <-r.Context().Done():
@@ -551,6 +553,7 @@ func Test_CallOnPremiseMutating_FetchWithoutAnAnswerKeepsItsKind(t *testing.T) {
 		then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.False())
 		kind, _ := btpingo.ClassifyOnPremError(err)
 		then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureTimeout))
+		then.AssertThat(t, hits.Load(), is.EqualTo(int32(1))) // it was the fetch that timed out
 	})
 	t.Run("proxy unreachable", func(t *testing.T) {
 		sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
@@ -587,4 +590,35 @@ func Test_CallOnPremiseMutating_FetchWithoutAnAnswerKeepsItsKind(t *testing.T) {
 		then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureLogonRejected))
 		then.AssertThat(t, hits.Load(), is.EqualTo(int32(1)))
 	})
+}
+
+// A re-fetch after SAP's 403 X-CSRF-Token: Required that is answered
+// without a token wraps ErrCSRFFetchFailed too, although the mutating
+// request reached SAP once (and was refused by the CSRF check).
+func Test_CallOnPremiseMutating_FailedRefetchIsCSRFFetchFailed(t *testing.T) {
+	var fetches, mutating atomic.Int32
+	sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if fetches.Add(1) == 1 {
+				w.Header().Set("X-CSRF-Token", "tok")
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mutating.Add(1)
+		w.Header().Set("X-CSRF-Token", "Required")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer sap.Close()
+	svc, err := btpingo.NewService(newBTPStackRoutedThrough(t, sap.URL).Env)
+	then.AssertThat(t, err, is.Nil())
+	resp, err := svc.CallOnPremiseMutating(context.Background(), "D",
+		http.MethodPost, "/x", nil, bytes.NewReader([]byte(`{}`)))
+	then.AssertThat(t, resp == nil, is.True())
+	then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.True())
+	kind, _ := btpingo.ClassifyOnPremError(err)
+	then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureCSRFFetchFailed))
+	then.AssertThat(t, fetches.Load(), is.EqualTo(int32(2)))
+	then.AssertThat(t, mutating.Load(), is.EqualTo(int32(1)))
 }

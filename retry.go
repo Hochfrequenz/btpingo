@@ -45,10 +45,14 @@ type RetryPolicy struct {
 // which can pass), never otherwise. A missing fetch path, a node that
 // issues no token (a 2xx without one) or a fetch in the wrong client
 // answers the same way on every attempt, and a fetch rejected with 401
-// would cost another failed logon each time. The retry itself is safe:
-// the mutating request was never sent. A fetch that failed without an
-// answer (a transport error, a timeout) keeps the kind of that error, and
-// Retryable treats it like any other call.
+// would cost another failed logon each time. A retry is safe: the
+// mutating request was not executed (not sent, or refused by SAP's CSRF
+// check before the re-fetch failed). [RetryMutating] still makes a single
+// attempt unless RetryPolicy.Idempotent is set, because its fn is opaque;
+// the rule takes effect there only with Idempotent, and in [Retry] /
+// [RetryDo]. A fetch that failed without an answer (a transport error, a
+// timeout) keeps the kind of that error, and Retryable treats it like any
+// other call.
 // It neither reads nor closes resp.Body and does not inspect application codes.
 func Retryable(resp *http.Response, err error) bool {
 	if err != nil {

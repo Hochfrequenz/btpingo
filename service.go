@@ -147,10 +147,13 @@ var ErrOnPremResponseTooLarge = errors.New("on-prem response exceeds configured 
 // its CSRF token fetch was answered but yielded no token: a non-2xx status
 // (the fetch path does not exist, or the fetch was rejected with 401), or
 // a 2xx without an X-CSRF-Token header (a node that issues no token). The
-// mutating request was not sent. The error message carries the fetch path
-// and status for the log. It classifies as OnPremFailureCSRFFetchFailed;
-// Retryable retries it only if the fetch was answered 502 or 503. A fetch that failed without an answer
-// is not wrapped: a timeout stays a timeout.
+// mutating request was not executed: it was either not sent at all, or
+// sent once with a cached token, refused by SAP's CSRF check (403 with
+// X-CSRF-Token: Required), and the re-fetch then failed. The error
+// message carries the fetch path and status for the log. It classifies
+// as OnPremFailureCSRFFetchFailed; Retryable retries it only if the fetch
+// was answered 502 or 503. A fetch that failed without an answer is not
+// wrapped: a timeout stays a timeout.
 var ErrCSRFFetchFailed = errors.New("csrf token fetch failed")
 
 // ErrOnPremCrossOriginRedirect is returned by CallOnPremise and
@@ -579,10 +582,11 @@ func (s *Service) invalidateOn401(destName string) {
 //
 // Either failure wraps ErrCSRFFetchFailed: ClassifyOnPremError reports it
 // as OnPremFailureCSRFFetchFailed, RecommendedStatus as 502, and
-// Retryable retries it only if the fetch was answered 502 or 503. A fetch that fails without an answer (a
-// transport error, a timeout, a call a LogonBreaker refused) keeps that
-// error's own kind. Use CallOnPremise for calls that do not change
-// state, whatever their verb.
+// Retryable retries it only if the fetch was answered 502 or 503. The
+// same holds for the re-fetch after a 403 with X-CSRF-Token: Required.
+// A fetch that fails without an answer (a transport error, a timeout, a
+// call a LogonBreaker refused) keeps that error's own kind. Use
+// CallOnPremise for calls that do not change state, whatever their verb.
 //
 // The fetch is a body-less GET through CallOnPremise, so a 401 on it is
 // replayed once unless WithRetry401(false) is set: two failed logons

@@ -31,7 +31,7 @@ const (
 	OnPremFailureLogonRejected OnPremFailureKind = "logon_rejected"
 	// OnPremFailureCSRFFetchFailed: the CSRF token fetch of
 	// [Service.CallOnPremiseMutating] was answered without a token
-	// ([ErrCSRFFetchFailed]); the mutating request was not sent. A
+	// ([ErrCSRFFetchFailed]); the mutating request was not executed. A
 	// configuration problem (fetch path, client, a node that issues no
 	// token), not a network fault: answer 502. [Retryable] retries it only
 	// when the fetch itself was answered 502 or 503.
@@ -82,7 +82,8 @@ func ClassifyOnPremError(err error) (OnPremFailureKind, string) {
 		// transport fault, and not worth retrying.
 		return OnPremFailureSAPClientConflict, "sap-client supplied twice"
 	case errors.Is(err, ErrCSRFFetchFailed):
-		// Answered, but without a token: nothing was sent.
+		// Answered, but without a token: the mutating request was not
+		// executed.
 		return OnPremFailureCSRFFetchFailed, "on-premise csrf token fetch failed"
 	case errors.Is(err, context.DeadlineExceeded):
 		return OnPremFailureTimeout, "on-premise call timed out"
