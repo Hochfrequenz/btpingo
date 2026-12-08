@@ -27,8 +27,10 @@ const (
 
 // ClassifyOnPremError maps an error from [Service.CallOnPremise] or
 // [Service.CallOnPremiseMutating] to a typed kind plus a stable,
-// client-safe detail string suitable for the huma 502 envelope's
-// `detail` field. Returns ("", "") when err is nil — callers should
+// client-safe detail string suitable for an error envelope's message.
+// Which HTTP status goes with each kind is a separate question:
+// [RecommendedStatus] answers it (not every kind is a 502). Returns
+// ("", "") when err is nil — callers should
 // guard the err themselves; this is a classifier, not a status check.
 //
 // Recognised branches (in priority order):

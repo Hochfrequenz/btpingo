@@ -70,7 +70,19 @@ On a 401, `CallOnPremise` drops the cached connectivity token and destination. A
 
 `btpingo.Origin401(resp)` tells where a 401 came from, from the headers alone: `Origin401OnPrem` if the response has a `WWW-Authenticate` challenge (the ICF node rejected the credentials), `Origin401Proxy` if it has none (most likely the connectivity proxy rejected btpingo's bearer token, which self-heals), `Origin401None` for any other status. This is a heuristic: it relies on RFC 9110 requiring a challenge on an origin server's 401, and an on-prem system that omits it is reported as `Origin401Proxy`. The proxy's actual answer has not been verified against a live system and must be checked before relying on it; 407 and 403 are not classified. Call `Origin401` on the response before reading or dropping it. Act on a rejected logon (e.g. open a circuit breaker) only on `Origin401OnPrem`.
 
+### Gone clients
+
+A client that disconnects cancels the request context, and the on-prem call returns an error wrapping `context.Canceled`. `btpingo.IsClientGone(ctx, err)` reports this: `err` wraps `context.Canceled` and the request's own `ctx` is cancelled. A `Canceled` while the request is still alive (an upstream, or a shared call whose leader's client left) is not "gone", and `context.DeadlineExceeded` never is. `ginpingo.AbortError` applies it: for a gone client it logs one INFO `client disconnected` line instead of an ERROR, records status 499 (`btpingo.StatusClientClosedRequest`) for the access log and writes no body. huma handlers call `IsClientGone` themselves.
+
 Handlers should depend on the `OnPremCaller` (reads) or `OnPremMutator` (writes with CSRF) interface, not on `*Service`. Then a test can pass a one-method fake.
+
+Choose the interface by the call's effect, not by its HTTP verb. A POST that only reads, for example because its input does not fit in a URL, goes through `CallOnPremise`: it accepts any method and body and runs no CSRF handshake. `CallOnPremiseMutating` always fetches a CSRF token first (once per destination, then cached until SAP asks for a new one), with a GET on `WithCSRFFetchPath` (default `/sap/bc/adt/discovery`). If the fetch gets a non-2xx answer or no token, the call is never sent and the error classifies as `transport_error`, which reads like a network fault, and `Retryable` accepts it (a fetch that times out or is canceled keeps its own kind). This happens when:
+
+- the fetch answers 2xx without an `X-CSRF-Token` header, i.e. the ICF node issues no token (to be expected when its CSRF protection is switched off; inferred, not measured);
+- the fetch path does not exist on that node (the default exists only where ADT is served);
+- the fetch is rejected with 401, for instance because it reached a SAP client the technical user does not exist in. Like any body-less 401 it is replayed once unless `WithRetry401(false)` is set, so a wrong password costs two failed logons per fetch. A failed fetch caches nothing, so that repeats on every mutating call.
+
+Point `WithCSRFFetchPath` at the cheapest GET on the same ICF node as the mutating endpoints, and make sure the fetch reaches the right client. A `sap-client` written into the fetch path applies to every destination of the `Service`.
 
 The full API surface is listed in the package documentation: [`btpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo), [`btpingo/ginpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/ginpingo), [`btpingo/grpcpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/grpcpingo).
 
