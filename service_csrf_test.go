@@ -455,3 +455,51 @@ func Test_CallOnPremiseMutating_CustomFetchPath(t *testing.T) {
 	then.AssertThat(t, int(sap.fetchHits.Load()), is.EqualTo(1))
 	then.AssertThat(t, sap.lastMutatingTk.Load(), is.EqualTo[any]("tok-custom"))
 }
+
+// Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent
+// pins what the OnPremMutator / CallOnPremiseMutating docs promise about
+// a failed token fetch: the mutating request never reaches SAP, the
+// error classifies as OnPremFailureTransport and Retryable accepts it,
+// and a 401 on the fetch is replayed once (two logons) unless
+// WithRetry401(false) is set.
+func Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		opts      []btpingo.ServiceOption
+		wantHits  int32
+		wantInErr string
+	}{
+		{"2xx without token", http.StatusOK, nil, 1, "empty X-CSRF-Token header"},
+		{"fetch path missing", http.StatusNotFound, nil, 1, "status 404"},
+		{"401, replayed once", http.StatusUnauthorized, nil, 2, "status 401"},
+		{"401, no replay", http.StatusUnauthorized, []btpingo.ServiceOption{btpingo.WithRetry401(false)}, 1, "status 401"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var hits, mutating atomic.Int32
+			sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.Method != http.MethodGet {
+					mutating.Add(1)
+				}
+				w.WriteHeader(c.status)
+			}))
+			defer sap.Close()
+
+			s := newBTPStackRoutedThrough(t, sap.URL)
+			svc, err := btpingo.NewService(s.Env, c.opts...)
+			then.AssertThat(t, err, is.Nil())
+
+			resp, err := svc.CallOnPremiseMutating(context.Background(), "D",
+				http.MethodPost, "/x", nil, bytes.NewReader([]byte(`{}`)))
+			then.AssertThat(t, resp == nil, is.True())
+			then.AssertThat(t, strings.Contains(err.Error(), c.wantInErr), is.True())
+			kind, _ := btpingo.ClassifyOnPremError(err)
+			then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureTransport))
+			then.AssertThat(t, btpingo.Retryable(resp, err), is.True())
+			then.AssertThat(t, mutating.Load(), is.EqualTo(int32(0)))
+			then.AssertThat(t, hits.Load(), is.EqualTo(c.wantHits))
+		})
+	}
+}
