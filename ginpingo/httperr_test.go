@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -86,9 +87,15 @@ func Test_AbortError_IncludesRequestIDWhenSet(t *testing.T) {
 func captureSlog(t *testing.T) *strings.Builder {
 	t.Helper()
 	var buf strings.Builder
-	old := slog.Default()
+	old, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	t.Cleanup(func() {
+		// slog.SetDefault redirects the log package too, and restoring
+		// the built-in default logger does not undo that.
+		slog.SetDefault(old)
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
 	return &buf
 }
 
@@ -117,7 +124,6 @@ func serveAbort(t *testing.T, ctx context.Context, err error) *httptest.Response
 		ginpingo.AbortError(c, http.StatusBadGateway, btpingo.CodeUpstreamUnreachable,
 			"on-premise call failed", err)
 	})
-	r.GET("/after", func(c *gin.Context) {})
 	req := httptest.NewRequest(http.MethodGet, "/boom", nil).WithContext(ctx)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)

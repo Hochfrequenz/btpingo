@@ -50,8 +50,8 @@ func Test_IsClientGone_DeadlineExceededContext(t *testing.T) {
 	then.AssertThat(t, btpingo.IsClientGone(ctx, fmt.Errorf("x: %w", context.Canceled)), is.False())
 }
 
-// Test_IsClientGone_SingleflightWaiter: a cache miss behind singleflight
-// shares the leader's call. If the leader's client leaves, the waiter gets
+// Test_IsClientGone_SingleflightWaiter simulates a cache miss behind
+// singleflight (without the package itself): waiters share the leader's call. If the leader's client leaves, the waiter gets
 // the leader's Canceled while its own request is still alive. Classified
 // with the waiter's own context, that is an upstream error.
 func Test_IsClientGone_SingleflightWaiter(t *testing.T) {

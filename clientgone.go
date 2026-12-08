@@ -31,7 +31,10 @@ const StatusClientClosedRequest = 499
 // timeout and stays one, even if the client has also left.
 //
 // net/http cancels a request's context when the client closes the
-// connection (or the HTTP/2 stream), which is the case this targets. A
+// connection (or the HTTP/2 stream), which is the case this targets. On
+// HTTP/1.1 it notices only once the request body has been read to the end;
+// a client that leaves while the body is still being read shows up as a
+// body read error, not as a cancelled context. A
 // server that cancels request contexts itself, for example through
 // http.Server.BaseContext on shutdown, makes those requests look gone too.
 func IsClientGone(ctx context.Context, err error) bool {
