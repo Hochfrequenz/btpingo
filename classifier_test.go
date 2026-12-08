@@ -30,6 +30,14 @@ func Test_ClassifyOnPremError_DestinationNotFound(t *testing.T) {
 	then.AssertThat(t, detail, is.EqualTo("destination not found"))
 }
 
+func Test_ClassifyOnPremError_SAPClientConflict(t *testing.T) {
+	err := fmt.Errorf("wrapped: %w", btpingo.ErrSAPClientConflict)
+	kind, detail := btpingo.ClassifyOnPremError(err)
+	then.AssertThat(t, string(kind), is.EqualTo("sap_client_conflict"))
+	then.AssertThat(t, detail, is.EqualTo("sap-client supplied twice"))
+	then.AssertThat(t, btpingo.Retryable(nil, err), is.False())
+}
+
 func Test_ClassifyOnPremError_ResponseTooLarge(t *testing.T) {
 	kind, detail := btpingo.ClassifyOnPremError(btpingo.ErrOnPremResponseTooLarge)
 	then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureResponseTooLarge))

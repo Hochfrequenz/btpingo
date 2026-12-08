@@ -140,7 +140,11 @@ import (
 // b.Gate) or [LogonBreaker.Paused] (one destination; also via the
 // [LogonGate] interface) before its own cache and probe, and drops a
 // cached "ready" while it is non-nil; once a probe is due both are nil,
-// so the readiness call can be that probe. Handlers map
+// so the readiness call can be that probe. With this package's readiness
+// handler that is NewReadiness(probe, WithGate(b.Gate)). A huma handler
+// answers a refused call with humapingo.Error(ctx, 503,
+// CodeSAPLogonRejected, ...); [RecommendedStatus] returns 503 for
+// [OnPremFailureLogonRejected]. Handlers map
 // [ErrLogonRejected] (classified as [OnPremFailureLogonRejected] by
 // [ClassifyOnPremError]) to 503 with [CodeSAPLogonRejected]. [Retry]
 // does not repeat a refused call.

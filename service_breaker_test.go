@@ -221,3 +221,167 @@ func Test_HandlerCaller_LogonBreaker_CSRFRequiredDoesNotPause(t *testing.T) {
 		t.Fatalf("state %v", b.State(btpingotest.DefaultDestinationName))
 	}
 }
+
+// The sap-client conflict check runs before breaker admission: a caller
+// bug is answered with ErrSAPClientConflict even while the breaker is
+// open, and never takes the probe slot. Every attempt the breaker
+// guards (verifier, CSRF fetch, probe) carries the configured client.
+func Test_Service_LogonBreaker_SAPClientCheckRunsBeforeAdmission(t *testing.T) {
+	s := newSAPClientStack(t)
+	clk := newClock()
+	b := btpingo.NewLogonBreaker(btpingo.WithBreakerNow(clk.now), btpingo.WithBreakerInterval(time.Minute))
+	svc, err := btpingo.NewService(s.Env, btpingo.WithSAPClient("D", "010"),
+		btpingo.WithCSRFFetchPath(sapClientFetchPath), btpingo.WithLogonBreaker(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflict := func() {
+		t.Helper()
+		_, err := svc.CallOnPremise(context.Background(), "D", http.MethodGet, "/x?sap-client=001", nil, nil)
+		if !errors.Is(err, btpingo.ErrSAPClientConflict) {
+			t.Fatalf("err = %v, want ErrSAPClientConflict", err)
+		}
+	}
+	conflict() // unverified: must not become the verifier
+	if b.State("D") != btpingo.BreakerUnverified || len(s.requests()) != 0 {
+		t.Fatal("a conflicting call reached the breaker or SAP")
+	}
+	// The verifier is the CSRF fetch of a mutating call.
+	resp, err := svc.CallOnPremiseMutating(context.Background(), "D", http.MethodPost, "/write", nil, strings.NewReader("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	// Three proxy-looking 401s open the breaker.
+	for i := 0; i < 3; i++ {
+		resp, err := svc.CallOnPremise(context.Background(), "D", http.MethodGet, "/unauth", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if b.State("D") != btpingo.BreakerOpen {
+		t.Fatalf("state %v", b.State("D"))
+	}
+	conflict() // open: still the conflict, not ErrLogonRejected
+	clk.advance(time.Minute)
+	conflict() // probe due: must not take the probe slot
+	resp, err = svc.CallOnPremise(context.Background(), "D", http.MethodGet, "/ping", nil, nil)
+	if err != nil {
+		t.Fatalf("the next valid call must be the probe: %v", err)
+	}
+	_ = resp.Body.Close()
+	if b.State("D") != btpingo.BreakerClosed {
+		t.Fatalf("state %v after the probe", b.State("D"))
+	}
+	got := s.requests()
+	if len(got) != 6 { // fetch, write, 3 x unauth, probe
+		t.Fatalf("on-prem requests = %d, want 6", len(got))
+	}
+	for _, r := range got {
+		if c := r.query["sap-client"]; len(c) != 1 || c[0] != "010" {
+			t.Fatalf("%s %s carried sap-client %v", r.method, r.path, c)
+		}
+	}
+}
+
+// Readiness gated on the breaker answers not-ready without calling the
+// probe while the breaker is open, and its own probe becomes the
+// breaker's probe once one is due.
+func Test_Readiness_GatedOnTheLogonBreaker(t *testing.T) {
+	var unauthorized atomic.Bool
+	sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if unauthorized.Load() {
+			w.Header().Set("WWW-Authenticate", `Basic realm="SAP"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(sap.Close)
+	clk := newClock()
+	b := btpingo.NewLogonBreaker(btpingo.WithBreakerNow(clk.now), btpingo.WithBreakerInterval(time.Minute))
+	hc, err := btpingotest.NewHandlerCaller(sap.Config.Handler, btpingotest.WithLogonBreaker(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	var probes atomic.Int32
+	ready := btpingo.NewReadiness(func(ctx context.Context) error {
+		probes.Add(1)
+		resp, err := hc.CallOnPremise(ctx, btpingotest.DefaultDestinationName, http.MethodGet, "/ping", nil, nil)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return errors.New("not ok")
+		}
+		return nil
+	}, btpingo.WithGate(b.Gate), btpingo.WithReadinessTTL(time.Millisecond))
+	if !ready.Ready(context.Background()) {
+		t.Fatal("first readiness")
+	}
+	unauthorized.Store(true)
+	resp, err := hc.CallOnPremise(context.Background(), btpingotest.DefaultDestinationName, http.MethodGet, "/api", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if b.State(btpingotest.DefaultDestinationName) != btpingo.BreakerOpen {
+		t.Fatal("an API call's 401 must open the breaker")
+	}
+	before := probes.Load()
+	for i := 0; i < 5; i++ {
+		time.Sleep(2 * time.Millisecond) // past the readiness TTL
+		if ready.Ready(context.Background()) {
+			t.Fatal("ready while the breaker is open")
+		}
+	}
+	if probes.Load() != before {
+		t.Fatal("the readiness probe ran while the gate was closed")
+	}
+	unauthorized.Store(false) // the operator fixed the destination
+	clk.advance(time.Minute)
+	time.Sleep(2 * time.Millisecond)
+	if !ready.Ready(context.Background()) {
+		t.Fatal("once a probe is due, the readiness probe must be the breaker's probe")
+	}
+	if probes.Load() != before+1 || b.State(btpingotest.DefaultDestinationName) != btpingo.BreakerClosed {
+		t.Fatalf("probes %d, state %v", probes.Load()-before, b.State(btpingotest.DefaultDestinationName))
+	}
+}
+
+func Test_HandlerCaller_LogonBreaker_SAPClientCheckRunsBeforeAdmission(t *testing.T) {
+	sap, hits := rejectingSAP(t)
+	b := btpingo.NewLogonBreaker()
+	hc, err := btpingotest.NewHandlerCaller(sap.Config.Handler, btpingotest.WithLogonBreaker(b), btpingotest.WithSAPClient("010"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	const d = btpingotest.DefaultDestinationName
+	if _, err := hc.CallOnPremise(context.Background(), d, http.MethodGet, "/x?sap-client=001", nil, nil); !errors.Is(err, btpingo.ErrSAPClientConflict) {
+		t.Fatalf("unverified: %v", err)
+	}
+	if b.State(d) != btpingo.BreakerUnverified || hits.Load() != 0 {
+		t.Fatal("a conflicting call reached the breaker or SAP")
+	}
+	resp, err := hc.CallOnPremise(context.Background(), d, http.MethodGet, "/x", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close() // 401: opens
+	for _, call := range []func() error{
+		func() error {
+			_, err := hc.CallOnPremise(context.Background(), d, http.MethodGet, "/x?sap-client=001", nil, nil)
+			return err
+		},
+		func() error {
+			_, err := hc.CallOnPremiseMutating(context.Background(), d, http.MethodPost, "/x?sap-client=001", nil, strings.NewReader("x"))
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, btpingo.ErrSAPClientConflict) {
+			t.Fatalf("open breaker: %v, want the conflict", err)
+		}
+	}
+}
