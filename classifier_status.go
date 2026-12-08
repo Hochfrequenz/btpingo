@@ -24,6 +24,7 @@ import "net/http"
 //   - destination_not_found is a deployment misconfiguration (a destination
 //     missing in the subaccount). The client cannot fix it, and it is not
 //     the service's own fault either: the upstream leg is broken, so 502.
+//
 //   - response_too_large is a 4xx, not a 502. The request was valid and
 //     the on-prem system answered it; it is this request's answer that is
 //     larger than the deployment's cap ([*Service.OnPremResponseSizeLimit]).
@@ -33,6 +34,7 @@ import "net/http"
 //     a message that names the remedy; the classifier's own detail string
 //     cannot, because only the service knows which levers its API has.
 //     Log at INFO: nothing is broken.
+//
 //   - timeout means a deadline on some leg of the call ran out: the
 //     on-prem request itself, or the token fetch or destination lookup
 //     before it, so 504. Clients should back off rather than retry
@@ -40,12 +42,14 @@ import "net/http"
 //     keeps running the abandoned work. (A network timeout that does not
 //     wrap context.DeadlineExceeded, e.g. some dial timeouts, classifies
 //     as transport_error and so gets 502.)
+//
 //   - canceled means the caller's context was cancelled, normally because
 //     the client hung up. Nobody reads the status; 499 is for the access
 //     log. Log at INFO and, where the framework allows, write no body.
 //     A cancellation of a context the service itself owns while the
 //     client is still connected is a different event; treat it as the
 //     service's own bug, not as this row.
+//
 //   - transport_error covers everything else the on-prem leg can fail with
 //     (connectivity proxy, Cloud Connector, TLS, DNS, a cross-origin
 //     redirect), so 502.
