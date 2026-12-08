@@ -22,7 +22,7 @@
 //
 //   - [Service], [NewService]
 //   - [*Service.CallOnPremise], [*Service.CallOnPremiseMutating]
-//   - [OnPremCaller]                — interface handlers should depend on for reads
+//   - [OnPremCaller]                — interface handlers should depend on for reads, whatever the HTTP verb
 //   - [OnPremMutator]               — interface handlers should depend on for writes (CSRF)
 //   - [*Service.Authenticators]     — registry accessor for startup wiring of SSO / PP / …
 //   - [NewOnPremiseTransport], [ConnTokenProvider]
