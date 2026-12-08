@@ -53,7 +53,9 @@ func ProxyHandler(svc *btpingo.Service) gin.HandlerFunc {
 		if errors.Is(err, btpingo.ErrSAPClientConflict) {
 			// The request carried sap-client on a destination configured
 			// with btpingo.WithSAPClient. Nothing was sent upstream and the
-			// cause is the request, so 400, logged at INFO (nil error).
+			// cause is the request, so 400, and no ERROR line (nil error).
+			// btpingo.RecommendedStatus says 500 for this kind because there
+			// it is the handler's own bug; here the caller sent the header.
 			AbortError(c, http.StatusBadRequest, btpingo.CodeInvalidRequest,
 				"sap-client is set by the service for this destination; remove it from the request", nil)
 			return

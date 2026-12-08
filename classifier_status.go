@@ -58,7 +58,8 @@ import "net/http"
 //   - sap_client_conflict means the service's own code put a sap-client
 //     into a call on a destination configured with [WithSAPClient]: a bug
 //     in the service, not in the request and not upstream, so 500. Nothing
-//     was sent to the on-prem system.
+//     was sent to the on-prem system. (ginpingo.ProxyHandler answers 400
+//     instead: there the conflicting header comes from its caller.)
 //
 //   - logon_rejected means a [LogonBreaker] refused the call after the
 //     on-prem system rejected the destination's logon; nothing was sent.

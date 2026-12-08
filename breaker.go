@@ -168,11 +168,11 @@ type LogonBreaker struct {
 // before it lets one probe through.
 const DefaultBreakerInterval = 15 * time.Minute
 
-// DefaultLatchAfter is the default number of consecutive rejected probes
+// DefaultBreakerLatchAfter is the default number of consecutive rejected probes
 // that latch a [LogonBreaker]. 1 is the only value that keeps every
 // startup case below SAP's default login/fails_to_user_lock of 5; see
 // the bounds in the LogonBreaker documentation.
-const DefaultLatchAfter = 1
+const DefaultBreakerLatchAfter = 1
 
 // BreakerProbeRetryCap caps the pause after a probe that learned nothing: the
 // next probe is due after min(interval, BreakerProbeRetryCap).
@@ -310,7 +310,7 @@ func WithBreakerInterval(d time.Duration) BreakerOption {
 }
 
 // WithBreakerLatchAfter sets how many consecutive rejected probes latch the
-// breaker. Values below 1 reset to DefaultLatchAfter (1).
+// breaker. Values below 1 reset to DefaultBreakerLatchAfter (1).
 //
 // Read the bounds in the [LogonBreaker] documentation before raising it:
 // one wrong password costs up to 1 + n failed logons per start and
@@ -364,7 +364,7 @@ func NewLogonBreaker(opts ...BreakerOption) *LogonBreaker {
 		b.interval = DefaultBreakerInterval
 	}
 	if b.latchAfter < 1 {
-		b.latchAfter = DefaultLatchAfter
+		b.latchAfter = DefaultBreakerLatchAfter
 	}
 	if b.now == nil {
 		b.now = time.Now

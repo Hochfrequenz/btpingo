@@ -152,10 +152,10 @@ func (l *logBuf) Write(p []byte) (int, error) { l.mu.Lock(); defer l.mu.Unlock()
 func (l *logBuf) String() string              { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
 
 func Test_Breaker_Defaults(t *testing.T) {
-	if btpingo.DefaultLatchAfter != 1 {
-		t.Fatalf("DefaultLatchAfter = %d, the documented default is 1", btpingo.DefaultLatchAfter)
+	if btpingo.DefaultBreakerLatchAfter != 1 {
+		t.Fatalf("DefaultBreakerLatchAfter = %d, the documented default is 1", btpingo.DefaultBreakerLatchAfter)
 	}
-	if 1+btpingo.DefaultLatchAfter >= sapDefaultFailsToUserLock || 3+btpingo.DefaultLatchAfter >= sapDefaultFailsToUserLock {
+	if 1+btpingo.DefaultBreakerLatchAfter >= sapDefaultFailsToUserLock || 3+btpingo.DefaultBreakerLatchAfter >= sapDefaultFailsToUserLock {
 		t.Fatal("the default latch must keep 1 + L and 3 + L below SAP's default of 5")
 	}
 	if btpingo.DefaultBreakerInterval != 15*time.Minute {
@@ -323,7 +323,7 @@ func Test_Breaker_LatchesAtTheFirstRejectedProbe(t *testing.T) {
 			t.Fatalf("latched breaker must refuse: %v", err)
 		}
 	}
-	r.wantCalls(t, 1+btpingo.DefaultLatchAfter)
+	r.wantCalls(t, 1+btpingo.DefaultBreakerLatchAfter)
 	r.wantState(t, btpingo.BreakerLatched)
 	if !errors.Is(r.b.Paused(dest), btpingo.ErrLogonRejected) {
 		t.Fatal("latched must be paused")
@@ -357,7 +357,7 @@ func Test_Breaker_StrippedChallengeBoundStaysBelowSAPDefault(t *testing.T) {
 	r := newRig(replies(proxy401), time.Minute)
 	r.callN(50, time.Minute)
 	r.wantState(t, btpingo.BreakerLatched)
-	if got := int(r.s.calls.Load()); got != 3+btpingo.DefaultLatchAfter || got >= sapDefaultFailsToUserLock {
+	if got := int(r.s.calls.Load()); got != 3+btpingo.DefaultBreakerLatchAfter || got >= sapDefaultFailsToUserLock {
 		t.Fatalf("failed logons = %d, want 3 + 1 = 4 < %d", got, sapDefaultFailsToUserLock)
 	}
 }
@@ -495,8 +495,8 @@ func Test_Breaker_InFlightCallsEachCostAFailedLogon(t *testing.T) {
 	close(release)
 	wg.Wait()
 	r.callN(10, time.Minute)
-	if got := int(failed.Load()); got != n+btpingo.DefaultLatchAfter {
-		t.Fatalf("failed logons = %d, want N + L = %d", got, n+btpingo.DefaultLatchAfter)
+	if got := int(failed.Load()); got != n+btpingo.DefaultBreakerLatchAfter {
+		t.Fatalf("failed logons = %d, want N + L = %d", got, n+btpingo.DefaultBreakerLatchAfter)
 	}
 	r.wantState(t, btpingo.BreakerLatched)
 }

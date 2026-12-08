@@ -87,6 +87,12 @@ func Test_Service_ProxyHandler_Returns503WhileTheLogonBreakerIsOpen(t *testing.T
 }
 
 func Test_Service_ProxyHandler_Returns400OnCallerSAPClientConflict(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) { proxySAPClientConflict(t, method) })
+	}
+}
+
+func proxySAPClientConflict(t *testing.T, method string) {
 	var hits int
 	sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits++
@@ -104,7 +110,7 @@ func Test_Service_ProxyHandler_Returns400OnCallerSAPClientConflict(t *testing.T)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Any("/api/sap/:destination/*path", ginpingo.ProxyHandler(svc))
-	req := httptest.NewRequest(http.MethodGet, "/api/sap/D/x", nil)
+	req := httptest.NewRequest(method, "/api/sap/D/x", nil)
 	req.Header.Set("sap-client", "002")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
