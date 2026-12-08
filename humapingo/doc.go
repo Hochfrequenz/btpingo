@@ -58,12 +58,14 @@
 //     else in the same process.
 //
 // Why both variables and nothing else: huma.NewError has no context, so it
-// cannot fill request_id; huma.NewErrorWithContext is what huma uses for
-// every error it writes itself (request validation, body read failures,
+// cannot fill request_id; huma.NewErrorWithContext is what huma's core uses
+// for the errors it writes itself (request validation, body read failures,
 // the fallback for a handler's plain error) and receives the request
-// context. huma.Config.Transformers is no alternative: a transformer runs
-// after the Content-Type has been chosen, so the body would become the
-// envelope but still go out as application/problem+json.
+// context. Errors raised through huma.NewError, such as the 412 of huma's
+// conditional package, get the envelope with an empty request_id.
+// huma.Config.Transformers is no alternative: a transformer runs after the
+// Content-Type has been chosen, so the body would become the envelope but
+// still go out as application/problem+json.
 //
 // # request_id comes from the request context
 //
@@ -88,7 +90,23 @@
 //	validation failed: query.limit: expected number >= 1 (got 0)
 //
 // An echoed value is capped, and a value located at "body" (huma's copy of
-// the whole request body on a decode failure) is not echoed at all.
+// the whole request body on a decode failure) is not echoed at all. The
+// errors kept from the client are logged once at ERROR ("api error", with
+// status, code and request_id), so the request_id of a 500 leads to its
+// cause.
+//
+// # Resolvers
+//
+// A huma Resolver may return [Error] (with ctx.Context()); the response
+// then carries the resolver's status, code and message.
+//
+// # OpenAPI schema names
+//
+// The error types appear in the OpenAPI document as the schemas
+// "ErrorResponse" and "ErrorDetail" (huma's default namer uses the Go type
+// name). An API that registers a different type of the same name panics at
+// huma.Register with "duplicate name"; rename that type, or give the API's
+// registry a custom namer.
 //
 // # Status codes
 //

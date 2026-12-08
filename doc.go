@@ -138,13 +138,14 @@
 //     change of the service's API;
 //   - never reuse a built-in name for a different meaning. A domain code
 //     says what the client should do differently from the built-in code of
-//     the same status (for example 422 invalid_request "fix your input"
-//     against 422 table_not_readable "give up on this resource").
+//     the same status (for example 409 invoice_locked "wait and retry"
+//     against 409 invoice_archived "give up on this invoice").
 //
 // There is no global registry of codes, on purpose: a package-level
 // registry would need init-order and concurrency rules for no gain. Keep
-// the service's codes together in one const block, and have a test assert
-// that every code a handler emits is in it (see ExampleErrorCode).
+// the service's codes together in one list, and have the service's tests
+// assert that every code a handler emits is in it (ExampleErrorCode
+// shows the list and the check).
 //
 // # Test doubles (btpingotest)
 //

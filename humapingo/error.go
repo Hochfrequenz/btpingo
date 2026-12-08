@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -47,12 +47,22 @@ type ErrorResponse struct {
 // construction.
 func (e *ErrorResponse) Error() string { return e.ErrorEnvelope.Error.Message }
 
-// GetStatus implements huma.StatusError.
-func (e *ErrorResponse) GetStatus() int { return e.status }
+// GetStatus implements huma.StatusError. An ErrorResponse built without
+// [NewError] or [Error] has no status; it answers 500 rather than 200.
+func (e *ErrorResponse) GetStatus() int {
+	if e.status == 0 {
+		return http.StatusInternalServerError
+	}
+	return e.status
+}
 
 // GetHeaders implements huma.HeadersError: huma adds these headers to the
 // response before writing a handler-returned error. Never nil, because
 // huma.ErrorWithHeaders adds to the returned map.
+//
+// An ErrorResponse is per request: do not keep one in a package-level
+// variable and return it from concurrent requests. [WithHeader] and
+// huma.ErrorWithHeaders modify it.
 func (e *ErrorResponse) GetHeaders() http.Header {
 	if e.headers == nil {
 		e.headers = http.Header{}
@@ -77,7 +87,8 @@ func NewError(status int, code btpingo.ErrorCode, msg, requestID string) *ErrorR
 		ErrorEnvelope: btpingo.ErrorEnvelope{
 			Error: btpingo.ErrorDetail{Code: code, Message: msg, RequestID: requestID},
 		},
-		status: status,
+		status:  status,
+		headers: http.Header{},
 	}
 }
 
@@ -115,6 +126,11 @@ func Error(ctx context.Context, status int, code btpingo.ErrorCode, msg string) 
 //   - 502 → [btpingo.CodeUpstreamUnreachable]
 //   - any other 5xx → [btpingo.CodeInternal], any other status →
 //     [btpingo.CodeInvalidRequest]
+//
+// The last default is wrong for some statuses huma or a handler may raise
+// through huma.NewError: 409, 412 (huma's conditional package) or 429
+// answer invalid_request, "fix your input". Map those with
+// [WithStatusCode] if your API raises them that way.
 //
 // [WithStatusCode] adds or overrides entries for [Install].
 func CodeForStatus(status int) btpingo.ErrorCode {
@@ -173,42 +189,103 @@ var installOnce sync.Once
 // fills request_id from the request context; huma.NewError has no context
 // and leaves it empty.
 //
+// Errors handed to huma's constructors that carry no huma.ErrorDetail (a
+// handler's plain error behind huma's 500, the err of
+// huma.Error500InternalServerError("x", err)) never reach the client. They
+// are logged once at ERROR as "api error" with status, code and
+// request_id, as [github.com/hochfrequenz/btpingo/ginpingo.AbortError]
+// does, so a request_id from a 500 can be found in the log.
+//
+// An [ErrorResponse] among those errors keeps its code and message: a
+// huma Resolver that returns [Error] answers with the resolver's status,
+// code and message, not with "validation failed" and invalid_request.
+//
 // The replacement is process-global and runs at most once (sync.Once):
 // call Install from main before the first huma.Register, and never after
-// the server starts. Options of any call after the first are ignored. See
-// the package documentation for why.
-func Install(opts ...InstallOption) {
+// the server starts. Install reports whether this call installed; a later
+// call changes nothing and its options are ignored. See the package
+// documentation for why.
+func Install(opts ...InstallOption) bool {
+	installed := false
 	installOnce.Do(func() {
+		installed = true
 		cfg := &installConfig{codes: map[int]btpingo.ErrorCode{}}
 		for _, opt := range opts {
 			opt(cfg)
 		}
-		cfg.codes = maps.Clone(cfg.codes)
 		huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
-			return NewError(status, cfg.codeFor(status), envelopeMessage(msg, errs), "")
+			return cfg.build(context.Background(), status, msg, errs, "")
 		}
 		huma.NewErrorWithContext = func(ctx huma.Context, status int, msg string, errs ...error) huma.StatusError {
-			rid := ""
+			reqCtx, rid := context.Background(), ""
 			if ctx != nil {
-				rid = btpingo.RequestIDFromContext(ctx.Context())
+				reqCtx = ctx.Context()
+				rid = btpingo.RequestIDFromContext(reqCtx)
 			}
-			return NewError(status, cfg.codeFor(status), envelopeMessage(msg, errs), rid)
+			return cfg.build(reqCtx, status, msg, errs, rid)
 		}
 	})
+	return installed
+}
+
+// build is the installed constructor: the envelope for an error huma
+// raises, plus the operator log line for every error it keeps from the
+// client.
+func (c *installConfig) build(ctx context.Context, status int, msg string, errs []error, rid string) *ErrorResponse {
+	message, domainCode, dropped := fold(msg, errs)
+	code := domainCode
+	if code == "" {
+		code = c.codeFor(status)
+	}
+	if len(dropped) > 0 {
+		slog.ErrorContext(ctx, "api error",
+			"code", string(code),
+			"status", status,
+			"request_id", rid,
+			"err", errors.Join(dropped...),
+		)
+	}
+	return NewError(status, code, message, rid)
 }
 
 // maxValueChars caps an echoed request value, in runes, so a large
 // request value cannot turn into an equally large message.
 const maxValueChars = 200
 
-// envelopeMessage folds the structured fields of huma.ErrorDetail values
-// in errs into msg. Errors that are not huma.ErrorDetailer are dropped:
-// their text is never sent to the client.
+// envelopeMessage is the client-facing message of fold.
 func envelopeMessage(msg string, errs []error) string {
+	m, _, _ := fold(msg, errs)
+	return m
+}
+
+// fold turns huma's msg and errs into the envelope's message.
+//
+//   - huma.ErrorDetail values contribute their structured fields
+//     (location, message, the value the caller sent).
+//   - An [ErrorResponse] (a resolver's domain error) contributes its
+//     message, and the first one's code is returned as domainCode; huma's
+//     generic msg ("validation failed") is then left out.
+//   - Every other error is returned in dropped and never reaches the
+//     message: its text is not sent to the client.
+func fold(msg string, errs []error) (message string, domainCode btpingo.ErrorCode, dropped []error) {
 	parts := make([]string, 0, len(errs))
 	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		var resp *ErrorResponse
+		if errors.As(err, &resp) {
+			if domainCode == "" {
+				domainCode = resp.ErrorEnvelope.Error.Code
+			}
+			if m := resp.ErrorEnvelope.Error.Message; m != "" {
+				parts = append(parts, m)
+			}
+			continue
+		}
 		var detailer huma.ErrorDetailer
-		if err == nil || !errors.As(err, &detailer) {
+		if !errors.As(err, &detailer) {
+			dropped = append(dropped, err)
 			continue
 		}
 		d := detailer.ErrorDetail()
@@ -224,13 +301,14 @@ func envelopeMessage(msg string, errs []error) string {
 		}
 		parts = append(parts, part)
 	}
-	if len(parts) == 0 {
-		return msg
+	switch {
+	case len(parts) == 0:
+		return msg, domainCode, dropped
+	case msg == "" || domainCode != "":
+		return strings.Join(parts, "; "), domainCode, dropped
+	default:
+		return msg + ": " + strings.Join(parts, "; "), domainCode, dropped
 	}
-	if msg == "" {
-		return strings.Join(parts, "; ")
-	}
-	return msg + ": " + strings.Join(parts, "; ")
 }
 
 // renderValue renders the value the caller sent as JSON, capped to

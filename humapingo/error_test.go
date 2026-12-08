@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -268,4 +270,98 @@ func Test_CodeForStatus(t *testing.T) {
 	for status, want := range cases {
 		then.AssertThat(t, humapingo.CodeForStatus(status), is.EqualTo(want))
 	}
+}
+
+// captureSlog routes the default slog logger into a buffer for one test.
+func captureSlog(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	old, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(old)
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+	return &buf
+}
+
+// Test_DroppedError_IsLoggedWithRequestID: the text kept from the client
+// is logged once at ERROR with the request ID of the response.
+func Test_DroppedError_IsLoggedWithRequestID(t *testing.T) {
+	logs := captureSlog(t)
+	r, _ := newServer(t, plainConfig())
+
+	w := do(t, r, "/items/plain", "rid-log")
+
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusInternalServerError))
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	then.AssertThat(t, len(lines), is.EqualTo(1))
+	var line map[string]any
+	then.AssertThat(t, json.Unmarshal([]byte(lines[0]), &line), is.Nil())
+	then.AssertThat(t, line["level"], is.EqualTo[any]("ERROR"))
+	then.AssertThat(t, line["msg"], is.EqualTo[any]("api error"))
+	then.AssertThat(t, line["request_id"], is.EqualTo[any]("rid-log"))
+	then.AssertThat(t, line["code"], is.EqualTo[any](string(btpingo.CodeInternal)))
+	then.AssertThat(t, strings.Contains(line["err"].(string), "sap-host unreachable"), is.True())
+}
+
+// Test_ValidationError_IsNotLogged: huma's validation details reach the
+// client and are not an operator matter.
+func Test_ValidationError_IsNotLogged(t *testing.T) {
+	logs := captureSlog(t)
+	r, _ := newServer(t, plainConfig())
+
+	w := do(t, r, "/items/a?limit=0", "")
+
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusUnprocessableEntity))
+	then.AssertThat(t, logs.String(), is.EqualTo(""))
+}
+
+type lockedInput struct {
+	ID string `path:"id"`
+}
+
+// Resolve rejects one id with a domain error, as a huma Resolver may.
+func (in *lockedInput) Resolve(ctx huma.Context) []error {
+	if in.ID == "locked" {
+		return []error{humapingo.Error(ctx.Context(), http.StatusConflict, codeInvoiceLocked, "invoice is locked")}
+	}
+	return nil
+}
+
+// Test_ResolverDomainError_KeepsCodeAndMessage: huma passes a resolver's
+// errors to NewErrorWithContext as "validation failed" errs; the domain
+// error's status, code and message survive.
+func Test_ResolverDomainError_KeepsCodeAndMessage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(ginpingo.RequestID())
+	api := humagin.New(r, plainConfig())
+	huma.Register(api, huma.Operation{
+		OperationID: "get-invoice", Method: http.MethodGet, Path: "/invoices/{id}",
+	}, func(ctx context.Context, in *lockedInput) (*itemOutput, error) {
+		return &itemOutput{}, nil
+	})
+
+	w := do(t, r, "/invoices/locked", "rid-res")
+
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusConflict))
+	env := decode(t, w)
+	then.AssertThat(t, env.Error.Code, is.EqualTo(codeInvoiceLocked))
+	then.AssertThat(t, env.Error.Message, is.EqualTo("invoice is locked"))
+	then.AssertThat(t, env.Error.RequestID, is.EqualTo("rid-res"))
+}
+
+func Test_ErrorResponse_ZeroStatusIs500(t *testing.T) {
+	then.AssertThat(t, (&humapingo.ErrorResponse{}).GetStatus(), is.EqualTo(http.StatusInternalServerError))
+}
+
+func Test_Install_SecondCallIsNoOp(t *testing.T) {
+	// TestMain installed already.
+	then.AssertThat(t, humapingo.Install(humapingo.WithStatusCode(http.StatusTooManyRequests, "other")), is.False())
+	err := huma.NewError(http.StatusTooManyRequests, "slow down")
+	var resp *humapingo.ErrorResponse
+	then.AssertThat(t, errors.As(err, &resp), is.True())
+	then.AssertThat(t, resp.ErrorEnvelope.Error.Code, is.EqualTo(codeTooManyRequests))
 }

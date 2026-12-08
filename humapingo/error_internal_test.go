@@ -57,3 +57,16 @@ func Test_renderValue_UnmarshalableFallsBack(t *testing.T) {
 	got := renderValue(&huma.ErrorDetail{Location: "query.x", Value: make(chan int)})
 	then.AssertThat(t, got != "", is.True())
 }
+
+func Test_fold_DomainErrorAndDropped(t *testing.T) {
+	plain := errors.New("sensitive: host=internal")
+	msg, code, dropped := fold("validation failed", []error{
+		NewError(409, "invoice_locked", "invoice is locked", ""),
+		&huma.ErrorDetail{Location: "path.id", Message: "too long"},
+		plain,
+	})
+	then.AssertThat(t, msg, is.EqualTo("invoice is locked; path.id: too long"))
+	then.AssertThat(t, string(code), is.EqualTo("invoice_locked"))
+	then.AssertThat(t, len(dropped), is.EqualTo(1))
+	then.AssertThat(t, dropped[0] == plain, is.True())
+}
