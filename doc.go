@@ -116,6 +116,14 @@
 // those before opting into a retry; they must not present them as plain
 // transport errors.
 //
+// When the decision depends on the response body, use [RetryDo] (and
+// [RetryMutatingDo] for writes, with the same Idempotent opt-in): the
+// callback makes the call, reads and closes the body itself, captures what
+// it needs, and returns (retry bool, err error). Backoff, jitter, Clock and
+// context handling are those of Retry, and the final error is returned
+// unchanged. Never ask for a retry after a timeout or an HTTP 504, whatever
+// the body says.
+//
 // # Test doubles (btpingotest)
 //
 // The subpackage [github.com/hochfrequenz/btpingo/btpingotest] is for tests
