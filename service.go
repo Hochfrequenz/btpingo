@@ -66,6 +66,7 @@ type Service struct {
 	userAgent               string
 	onPremResponseSizeLimit int64
 	noRetry401              bool
+	breaker                 *LogonBreaker
 
 	// csrf runs the CSRF handshake of CallOnPremiseMutating.
 	csrf *onprem.CSRF
@@ -144,6 +145,7 @@ type serviceOptions struct {
 	onPremResponseSizeLimit int64
 	destinationCacheTTL     time.Duration
 	noRetry401              bool
+	breaker                 *LogonBreaker
 }
 
 // WithUserAgent sets the User-Agent header for outbound on-prem requests.
@@ -200,6 +202,19 @@ func WithDestinationCacheTTL(d time.Duration) ServiceOption {
 // and risk locking the SAP user. Body-carrying calls are never replayed.
 func WithRetry401(retry bool) ServiceOption {
 	return func(o *serviceOptions) { o.noRetry401 = !retry }
+}
+
+// WithLogonBreaker routes every on-premise attempt of the Service through
+// b: CallOnPremise, and with it the CSRF token fetch and the call of
+// CallOnPremiseMutating. A refused call fails with ErrLogonRejected (or
+// ErrLogonUnverified) without reaching the on-prem system. It implies
+// WithRetry401(false): a replay after a 401 would cost a second failed
+// logon. The destination token and the destination lookup run before
+// the breaker, so their failures do not count as attempts. See
+// LogonBreaker for the states and the bounds on failed logons. A nil b
+// installs no breaker.
+func WithLogonBreaker(b *LogonBreaker) ServiceOption {
+	return func(o *serviceOptions) { o.breaker = b }
 }
 
 // NewService wires a Service using the defaults listed in DefaultMgmtTimeout,
@@ -270,10 +285,16 @@ func NewService(env *Env, opts ...ServiceOption) (*Service, error) {
 		onPremClient:            &http.Client{Transport: transport, Timeout: o.onPremiseTimeout, CheckRedirect: checkOnPremRedirect},
 		userAgent:               o.userAgent,
 		onPremResponseSizeLimit: o.onPremResponseSizeLimit,
-		noRetry401:              o.noRetry401,
+		noRetry401:              o.noRetry401 || o.breaker != nil,
+		breaker:                 o.breaker,
 		csrf:                    onprem.NewCSRF(o.csrfFetchPath),
 	}, nil
 }
+
+// LogonBreaker returns the breaker installed with WithLogonBreaker, or
+// nil. A nil *LogonBreaker is a valid LogonGate that never pauses, so a
+// readiness check can call it unconditionally.
+func (s *Service) LogonBreaker() *LogonBreaker { return s.breaker }
 
 // Authenticators exposes the registry so callers can plug in Auth0 / SSO /
 // PrincipalPropagation handlers at startup.
@@ -297,7 +318,8 @@ func (s *Service) Authenticators() *AuthenticatorRegistry { return s.authenticat
 // either cache: it means "authenticated but not authorized", which a
 // fresh token cannot fix and re-trying would mask real
 // auth-policy bugs.
-// WithRetry401(false) switches that single replay off. Use Origin401 on
+// WithRetry401(false) switches that single replay off, and so does
+// WithLogonBreaker, which also guards the call itself. Use Origin401 on
 // a 401 response to tell the connectivity proxy's rejection from the
 // on-prem system's.
 // The returned response body must be closed by the caller.
@@ -322,7 +344,9 @@ func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffi
 		return nil, fmt.Errorf("destination lookup: %w", err)
 	}
 
-	resp, err := s.callOnce(ctx, dest, method, pathSuffix, headers, body)
+	resp, err := s.breaker.Guard(ctx, destName, func(ctx context.Context) (*http.Response, error) {
+		return s.callOnce(ctx, dest, method, pathSuffix, headers, body)
+	})
 	if err != nil {
 		return nil, err
 	}

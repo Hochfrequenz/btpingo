@@ -46,7 +46,8 @@ var (
 //     decoding, transport errors as *url.Error;
 //   - the response body is capped (default btpingo.DefaultOnPremResponseSizeLimit);
 //     reading past the cap yields btpingo.ErrOnPremResponseTooLarge;
-//   - a 401 is retried once when the call has no body;
+//   - a 401 is retried once when the call has no body (not with WithLogonBreaker);
+//   - WithLogonBreaker guards every call like btpingo.WithLogonBreaker;
 //   - CallOnPremiseMutating runs the same CSRF handshake as the Service;
 //   - the context is honoured.
 //
@@ -71,6 +72,7 @@ type HandlerCaller struct {
 	fault     func(*http.Request) error
 	csrfPath  string
 	noRetry   bool
+	breaker   *btpingo.LogonBreaker
 
 	csrf   *onprem.CSRF
 	client *http.Client
@@ -138,6 +140,13 @@ func WithRetry401(retry bool) HandlerCallerOption {
 	return func(c *HandlerCaller) { c.noRetry = !retry }
 }
 
+// WithLogonBreaker routes every call through b like
+// btpingo.WithLogonBreaker: CallOnPremise, the CSRF fetch and the call of
+// CallOnPremiseMutating, with the 401 replay switched off.
+func WithLogonBreaker(b *btpingo.LogonBreaker) HandlerCallerOption {
+	return func(c *HandlerCaller) { c.breaker = b }
+}
+
 // WithTransportFault installs a hook that runs on every request after
 // it has been built (so it sees the filtered headers) and before it is
 // sent. A non-nil error is returned from the call as if the transport
@@ -201,13 +210,15 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 	if destName != c.dest {
 		return nil, fmt.Errorf("destination lookup: %w", fmt.Errorf("%w: %q", btpingo.ErrDestinationNotFound, destName))
 	}
-	resp, err := c.callOnce(ctx, method, pathSuffix, headers, body)
+	resp, err := c.breaker.Guard(ctx, destName, func(ctx context.Context) (*http.Response, error) {
+		return c.callOnce(ctx, method, pathSuffix, headers, body)
+	})
 	if err != nil {
 		return nil, err
 	}
 	// Same retry decision as Service: one more attempt on 401 when the
-	// caller handed over no body.
-	if !c.noRetry && onprem.Retry401(resp.StatusCode, body) {
+	// caller handed over no body, never with a logon breaker.
+	if !c.noRetry && c.breaker == nil && onprem.Retry401(resp.StatusCode, body) {
 		_ = resp.Body.Close()
 		return c.callOnce(ctx, method, pathSuffix, headers, nil)
 	}

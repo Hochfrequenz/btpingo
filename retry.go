@@ -28,13 +28,16 @@ type RetryPolicy struct {
 // Retryable reports whether an attempt is worth repeating: a plain transport
 // error classified by [ClassifyOnPremError], or an HTTP 502 or 503 without an
 // error. Timeouts (including net.Error timeouts), cancellation, missing
-// destinations, oversized responses, and all other statuses are not retried.
+// destinations, oversized responses, calls a [LogonBreaker] refused
+// ([ErrLogonRejected], [ErrLogonUnverified]), and all other statuses are not
+// retried.
 // It neither reads nor closes resp.Body and does not inspect application codes.
 func Retryable(resp *http.Response, err error) bool {
 	if err != nil {
 		kind, _ := ClassifyOnPremError(err)
 		var netErr net.Error
 		return resp == nil && kind == OnPremFailureTransport &&
+			!errors.Is(err, ErrLogonUnverified) &&
 			(!errors.As(err, &netErr) || !netErr.Timeout())
 	}
 	return resp != nil && (resp.StatusCode == http.StatusBadGateway ||

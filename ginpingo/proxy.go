@@ -1,6 +1,7 @@
 package ginpingo
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -48,6 +49,11 @@ func ProxyHandler(svc *btpingo.Service) gin.HandlerFunc {
 			resp, err = svc.CallOnPremiseMutating(c.Request.Context(), destName, c.Request.Method, suffix, c.Request.Header, c.Request.Body)
 		} else {
 			resp, err = svc.CallOnPremise(c.Request.Context(), destName, c.Request.Method, suffix, c.Request.Header, c.Request.Body)
+		}
+		if errors.Is(err, btpingo.ErrLogonRejected) {
+			AbortError(c, http.StatusServiceUnavailable, btpingo.CodeSAPLogonRejected,
+				"on-premise logon rejected; calls are paused until an operator fixes the destination", err)
+			return
 		}
 		if err != nil {
 			AbortError(c, http.StatusBadGateway, btpingo.CodeUpstreamUnreachable,

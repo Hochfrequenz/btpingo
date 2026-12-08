@@ -92,6 +92,17 @@
 //   - [WithRetry401] — switch off the single replay after a 401
 //   - [OnPremNon2xxDetail] — stable detail string for the non-2xx-from-SAP path
 //
+// ## Logon breaker
+//
+//   - [LogonBreaker], [NewLogonBreaker], [WithLogonBreaker], [*Service.LogonBreaker]
+//   - [*LogonBreaker.Wrap], [*LogonBreaker.Guard], [*LogonBreaker.Paused], [*LogonBreaker.State]
+//   - [LogonGate] — what a readiness check needs
+//   - [BreakerOption], [WithBreakerInterval], [WithLatchAfter], [WithVerdict],
+//     [WithBreakerNow], [WithBreakerCallTimeout]
+//   - [Verdict], [DefaultVerdict], [PeekBody], [BreakerState]
+//   - [ErrLogonRejected], [ErrLogonUnverified], [OnPremFailureLogonRejected], [CodeSAPLogonRejected]
+//   - [DefaultBreakerInterval], [DefaultLatchAfter], [MinProbeRetry]
+//
 // # Conservative retries
 //
 // [Retry] wraps read-only calls with [RetryPolicy]: by default, at most two
