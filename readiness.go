@@ -43,6 +43,7 @@ type readinessOptions struct {
 	probeTimeout time.Duration
 	gate         func() error
 	now          func() time.Time
+	afterProbe   func() // test hook: runs after a probe ended, before its waiters are answered
 }
 
 // WithReadinessTTL sets how long a probe result is reused. Both outcomes
@@ -183,7 +184,7 @@ func (r *Readiness) Ready(ctx context.Context) bool {
 		r.Invalidate()
 		return false
 	}
-	ready, fresh, outdatedRunning := r.cacheState()
+	ready, fresh, outdatedRunning, gen := r.cacheState()
 	if fresh {
 		return ready
 	}
@@ -209,8 +210,12 @@ func (r *Readiness) Ready(ctx context.Context) bool {
 	defer timer.Stop()
 	select {
 	case res := <-ch:
-		ready, _ := res.Val.(bool)
-		return ready
+		pr, _ := res.Val.(probeResult)
+		// A probe that started before the last drop of the cache answers
+		// only its own waiters. singleflight clears its key only after the
+		// probe returned, so a request arriving in between can still join
+		// that probe; it must not take over the outdated answer.
+		return pr.ready && pr.gen >= gen
 	case <-ctx.Done():
 		return false
 	case <-timer.C:
@@ -221,7 +226,9 @@ func (r *Readiness) Ready(ctx context.Context) bool {
 // Invalidate drops the cached result, so that the next request probes.
 // A probe already running does not refill the cache, and its answer goes
 // only to the requests already waiting for it; until it ends, later
-// requests answer "not ready" without starting a second probe.
+// requests answer "not ready" without starting a second probe. A probe
+// that ignores its context and never ends therefore keeps the answer at
+// "not ready" after an Invalidate.
 func (r *Readiness) Invalidate() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -229,10 +236,21 @@ func (r *Readiness) Invalidate() {
 	r.gen++
 }
 
+// probeResult is what one shared probe answers its waiters: the verdict
+// and the cache generation the probe started in.
+type probeResult struct {
+	ready bool
+	gen   uint64
+}
+
 // runProbe runs one probe inside the singleflight flight and caches its
 // result.
-func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
+func (r *Readiness) runProbe(ctx context.Context) (res probeResult) {
+	if r.opts.afterProbe != nil {
+		defer r.opts.afterProbe()
+	}
 	gen := r.startProbe()
+	res.gen = gen
 	defer r.endProbe()
 	returned := false
 	// With DoChan, singleflight re-panics on a fresh goroutine that no
@@ -245,7 +263,7 @@ func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
 			slog.ErrorContext(ctx, "readiness probe panicked",
 				"recovered", rec, "stack", string(debug.Stack()))
 			r.store(false, gen)
-			ready = false
+			res.ready = false
 		} else if !returned {
 			// runtime.Goexit: no waiter gets a result, so at least cache
 			// the failure.
@@ -266,7 +284,8 @@ func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
 	}
 	r.store(err == nil, gen)
 	returned = true
-	return err == nil
+	res.ready = err == nil
+	return res
 }
 
 // startProbe marks a probe as running and returns the generation it
@@ -285,21 +304,22 @@ func (r *Readiness) endProbe() {
 }
 
 // cacheState reports the cached result, whether it is still within the
-// TTL (a result exactly TTL old is stale), and whether a probe from
-// before the last drop of the cache is still running.
-func (r *Readiness) cacheState() (ready, fresh, outdatedRunning bool) {
+// TTL (a result exactly TTL old is stale), whether a probe from before
+// the last drop of the cache is still running, and the current cache
+// generation.
+func (r *Readiness) cacheState() (ready, fresh, outdatedRunning bool, gen uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	outdatedRunning = r.running && r.runningGen != r.gen
 	if !r.cached || r.opts.now().Sub(r.checkedAt) >= r.opts.ttl {
-		return false, false, outdatedRunning
+		return false, false, outdatedRunning, r.gen
 	}
-	return r.ready, true, outdatedRunning
+	return r.ready, true, outdatedRunning, r.gen
 }
 
 // cachedResult reports the cached result and whether it is fresh.
 func (r *Readiness) cachedResult() (ready, fresh bool) {
-	ready, fresh, _ = r.cacheState()
+	ready, fresh, _, _ = r.cacheState()
 	return ready, fresh
 }
 

@@ -566,3 +566,74 @@ func Test_Readiness_GoexitInTheProbeIsCachedAsNotReady(t *testing.T) {
 	then.AssertThat(t, serve(r, http.MethodGet).Code, is.EqualTo(http.StatusServiceUnavailable))
 	then.AssertThat(t, f.callCount(), is.EqualTo(1))
 }
+
+// singleflight drops its key only after the probe has returned, so a
+// request can still join a probe that ended. If the cache was dropped
+// while that probe ran, the request must not take over its answer.
+func Test_Readiness_RequestJoiningAnEndedOutdatedProbeGetsNotReady(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	f := &fakeProbe{block: release, arrived: make(chan struct{}, 4)}
+
+	var r *btpingo.Readiness
+	late := make(chan bool, 1)
+	entered := make(chan struct{}, 4) // the gate doubles as "a request started"
+	var hookOnce sync.Once
+	r = btpingo.NewReadiness(f.probe,
+		btpingo.WithGate(func() error { entered <- struct{}{}; return nil }),
+		btpingo.WithReadinessAfterProbe(func() {
+			hookOnce.Do(func() {
+				// In the window: probe ended, key still held. This request
+				// joins the old flight; its answer arrives once the hook
+				// returns. The sleep covers the few instructions between
+				// the gate and DoChan; if it ever falls short, the late
+				// request starts its own probe and the call count below
+				// names that, rather than a wrong verdict passing.
+				go func() { late <- r.Ready(context.Background()) }()
+				<-entered
+				time.Sleep(50 * time.Millisecond)
+			})
+		}))
+
+	first := make(chan bool, 1)
+	go func() { first <- r.Ready(context.Background()) }()
+	<-entered
+	select {
+	case <-f.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no probe started")
+	}
+	r.Invalidate()
+	free()
+
+	then.AssertThat(t, <-first, is.True()) // its own waiter
+	then.AssertThat(t, <-late, is.False())
+	then.AssertThat(t, f.callCount(), is.EqualTo(1))
+}
+
+// A panicking probe that started before an Invalidate must still clear
+// its running state, so that the next request probes again.
+func Test_Readiness_PanickingOutdatedProbeDoesNotBlockTheNextProbe(t *testing.T) {
+	release := make(chan struct{})
+	f := &fakeProbe{block: release, arrived: make(chan struct{}, 4), panicWith: "boom"}
+	r := btpingo.NewReadiness(f.probe)
+
+	first := make(chan int, 1)
+	go func() { first <- serve(r, http.MethodGet).Code }()
+	select {
+	case <-f.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no probe started")
+	}
+	r.Invalidate()
+	close(release)
+	then.AssertThat(t, <-first, is.EqualTo(http.StatusServiceUnavailable))
+
+	f.mu.Lock()
+	f.panicWith, f.block = nil, nil
+	f.mu.Unlock()
+	then.AssertThat(t, serve(r, http.MethodGet).Code, is.EqualTo(http.StatusOK))
+	then.AssertThat(t, f.callCount(), is.EqualTo(2))
+}

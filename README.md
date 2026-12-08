@@ -144,7 +144,7 @@ r.HEAD("/readyz", gin.WrapH(ready))
 3. **One probe at a time.** Concurrent requests share one in-flight probe, and no second probe starts while one runs; a waiter whose request ends returns at once while the probe continues and fills the cache. No request waits longer than the probe timeout plus one second.
 4. **Detached, with its own deadline** (`WithProbeTimeout`, default 10 s). A caller that hangs up does not cache "not ready", and a hung backend does not hold goroutines for the API timeout.
 5. **Panics are recovered** in the probe, logged with the stack and cached as "not ready". Unrecovered, a panic inside a shared probe would end the process.
-6. **Gate** (`WithGate`). While the gate returns an error (e.g. a logon breaker is open), the answer is "not ready" without calling the backend, and the cached result is dropped. A probe already running then does not refill the cache, and until it ends later requests answer "not ready" without starting another. `Invalidate` does the same by hand.
+6. **Gate** (`WithGate`). While the gate returns an error (e.g. a logon breaker is open), the answer is "not ready" without calling the backend, and the cached result is dropped. A probe already running then does not refill the cache, and until it ends later requests answer "not ready" without starting another (so a probe that ignores its context keeps it there). `Invalidate` does the same by hand.
 
 GET and HEAD are answered, other methods get 405. `Ready(ctx)` gives the same verdict as a bool, e.g. for a gRPC health service.
 
