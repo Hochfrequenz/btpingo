@@ -81,7 +81,8 @@ import (
 //
 // Under [DefaultVerdict] only a 2xx or a 401 ends UNVERIFIED: an app
 // whose first answers are mostly other statuses stays serialised (one
-// call at a time) until one arrives. Supply a [WithBreakerVerdict] that accepts
+// call at a time) until one arrives; with [WithBreakerStrictStartup] it
+// is paused for the gap after each of them. Supply a [WithBreakerVerdict] that accepts
 // the backend's own error answers if that matters.
 //
 // The probe and the verifier are detached from their caller's
@@ -387,7 +388,15 @@ func WithBreakerCallTimeout(d time.Duration) BreakerOption {
 // The cost: one call that learned nothing for any reason pauses every
 // call to that destination for up to a minute before the first verdict,
 // including a failure that never reached the on-prem system (a Cloud
-// Connector hiccup, a failing connectivity token fetch). In particular a
+// Connector hiccup, a failing connectivity token fetch) and an ordinary
+// error answer of the application (a 400, 404 or 500 that the verdict
+// does not judge): right after start, one invalid request can pause the
+// destination. Supply a [WithBreakerVerdict] that accepts the backend's
+// own error answers to avoid the latter. A 403 with X-CSRF-Token:
+// Required pauses too although SAP sends it after checking the logon:
+// btpingo never judges that answer, and under [WithLogonBreaker] it
+// cannot be the first answer, because the token fetch (a GET) verifies
+// the logon before any mutating call is sent. In particular a
 // caller's own short deadline now opens the pause: a readiness probe that
 // gives up after 1 s while the system is slow to answer the first call
 // makes the app refuse calls for the gap. Give the first callers (and the
@@ -862,16 +871,7 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 		d.nextProbe = now.Add(min(interval, BreakerProbeRetryCap))
 	}
 	if t.verifier {
-		d.verifying = false
-		if !d.verified && (timedOut || b.strict) {
-			// Ran into the call timeout: refuse for a short gap rather than
-			// queue calls behind successive verifiers. Strict: after any
-			// verifier that learned nothing, since its logon may have been
-			// rejected with the answer lost.
-			d.nextVerifier = now.Add(min(interval, BreakerProbeRetryCap))
-		}
-		close(d.wake)
-		d.wake = make(chan struct{})
+		d.endVerifier(now.Add(min(interval, BreakerProbeRetryCap)), timedOut || b.strict)
 	}
 	d.mu.Unlock()
 	if proxyNote {
@@ -881,6 +881,22 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 	if logLine != nil {
 		logLine()
 	}
+}
+
+// endVerifier frees the verifier slot and wakes the waiting calls. If
+// the verifier left the destination unverified and gap is true (it ran
+// into the call timeout, or the breaker is strict), calls are refused
+// until gapUntil rather than queue behind successive verifiers; with
+// strict, because the lost answer may have been a rejected logon. The gap
+// is set before the waiters wake, so none of them becomes the next
+// verifier. Called with mu held.
+func (d *destBreaker) endVerifier(gapUntil time.Time, gap bool) {
+	d.verifying = false
+	if !d.verified && gap {
+		d.nextVerifier = gapUntil
+	}
+	close(d.wake)
+	d.wake = make(chan struct{})
 }
 
 // discardStale drops the verdict of a call admitted before the last open

@@ -1001,14 +1001,14 @@ func csrfRequired(int) (*http.Response, error) {
 // the unverified gap, not only one that ran into the breaker's own timeout.
 func Test_Breaker_StrictStartupGapAfterEveryVerifierThatLearnedNothing(t *testing.T) {
 	for name, first := range map[string]func(int) (*http.Response, error){
-		"transport error":           refused,
-		"reset after the logon":     func(int) (*http.Response, error) { return nil, errors.New("read: connection reset by peer") },
-		"breaker's own timeout":     timedOut,
-		"status the verdict skips":  func(int) (*http.Response, error) { return answer(http.StatusBadGateway, false) },
-		"one proxy-looking 401":     proxy401,
-		"csrf required":             csrfRequired,
-		"panic":                     func(int) (*http.Response, error) { panic("boom") },
-		"nil response and no error": func(int) (*http.Response, error) { return nil, nil },
+		"transport error":                             refused,
+		"reset after the logon":                       func(int) (*http.Response, error) { return nil, errors.New("read: connection reset by peer") },
+		"breaker's own timeout (also without strict)": timedOut,
+		"status the verdict skips":                    func(int) (*http.Response, error) { return answer(http.StatusBadGateway, false) },
+		"one proxy-looking 401":                       proxy401,
+		"csrf required":                               csrfRequired,
+		"panic":                                       func(int) (*http.Response, error) { panic("boom") },
+		"nil response and no error":                   func(int) (*http.Response, error) { return nil, nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -1062,7 +1062,9 @@ func Test_Breaker_StrictStartupGapAfterEveryVerifierThatLearnedNothing(t *testin
 func Test_Breaker_StrictStartupGapAfterTheCallersOwnDeadline(t *testing.T) {
 	r := newRig(replies(func(n int) (*http.Response, error) {
 		if n == 1 {
-			time.Sleep(30 * time.Millisecond) // past the caller's deadline
+			// Past the caller's deadline; whose deadline it is was fixed
+			// at admission, so the sleep only makes the scene realistic.
+			time.Sleep(30 * time.Millisecond)
 			return timedOut(n)
 		}
 		return ok(n)
@@ -1096,9 +1098,13 @@ func Test_Breaker_StrictStartupWaiterSeesTheGap(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		go func() { waiters <- r.call(context.Background()) }()
 	}
-	time.Sleep(20 * time.Millisecond) // let the waiters queue up (not required for correctness)
+	// Let the waiters queue up behind the verifier. Not load-bearing: a
+	// waiter that arrives after the verifier ended meets the gap too.
+	time.Sleep(20 * time.Millisecond)
 	close(release)
-	<-first
+	if err := <-first; err == nil {
+		t.Fatal("the verifier must return its transport error")
+	}
 	for i := 0; i < 3; i++ {
 		if err := <-waiters; !errors.Is(err, btpingo.ErrLogonUnverified) {
 			t.Fatalf("waiter: %v", err)
@@ -1112,8 +1118,8 @@ func Test_Breaker_StrictStartupWaiterSeesTheGap(t *testing.T) {
 func Test_Breaker_StrictStartupBoundsLostAnswersByTime(t *testing.T) {
 	lost := func(int) (*http.Response, error) { return nil, errors.New("read: connection reset by peer") }
 	for name, tc := range map[string]struct {
-		strict  bool
-		maxSeen int
+		strict bool
+		want   int
 	}{
 		"strict":  {true, 10},   // one per BreakerProbeRetryCap over 10 minutes
 		"default": {false, 600}, // every call verifies at once
@@ -1121,8 +1127,8 @@ func Test_Breaker_StrictStartupBoundsLostAnswersByTime(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(replies(lost), btpingo.DefaultBreakerInterval, btpingo.WithBreakerStrictStartup(tc.strict))
 			r.callN(600, time.Second) // ten minutes, one call a second
-			if got := int(r.s.calls.Load()); got != tc.maxSeen {
-				t.Fatalf("calls that reached the system = %d, want %d", got, tc.maxSeen)
+			if got := int(r.s.calls.Load()); got != tc.want {
+				t.Fatalf("calls that reached the system = %d, want %d", got, tc.want)
 			}
 		})
 	}
