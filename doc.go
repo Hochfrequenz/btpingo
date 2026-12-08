@@ -47,6 +47,9 @@
 //   - [CodeInvalidRequest], [CodeUnauthorized], [CodeForbidden],
 //     [CodeNotFound], [CodeMethodNotAllowed], [CodeRequestTooLarge],
 //     [CodeUpstreamUnreachable], [CodeInternal]
+//   - writers: github.com/hochfrequenz/btpingo/ginpingo.AbortError for gin,
+//     github.com/hochfrequenz/btpingo/humapingo for huma (its own
+//     validation errors included)
 //
 // ## Environment / VCAP bindings
 //
@@ -115,6 +118,33 @@
 // retried. Callers with application-specific failure signals must handle
 // those before opting into a retry; they must not present them as plain
 // transport errors.
+//
+// # Domain error codes
+//
+// The built-in [ErrorCode] values cover what this module's own middleware
+// produces. A service declares the codes of its own domain as constants of
+// type [ErrorCode] in its own package and passes them to the writer like
+// any built-in code:
+//
+//	const CodeInvoiceLocked btpingo.ErrorCode = "invoice_locked"
+//
+//	ginpingo.AbortError(c, http.StatusConflict, CodeInvoiceLocked, "invoice is locked", nil)
+//	return nil, humapingo.Error(ctx, http.StatusConflict, CodeInvoiceLocked, "invoice is locked")
+//
+// Rules, because clients switch on code:
+//
+//   - lowercase snake_case, like the built-in codes;
+//   - stable once released: renaming or removing a code is a breaking
+//     change of the service's API;
+//   - never reuse a built-in name for a different meaning. A domain code
+//     says what the client should do differently from the built-in code of
+//     the same status (for example 422 invalid_request "fix your input"
+//     against 422 table_not_readable "give up on this resource").
+//
+// There is no global registry of codes, on purpose: a package-level
+// registry would need init-order and concurrency rules for no gain. Keep
+// the service's codes together in one const block, and have a test assert
+// that every code a handler emits is in it (see ExampleErrorCode).
 //
 // # Test doubles (btpingotest)
 //

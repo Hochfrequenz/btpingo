@@ -4,7 +4,8 @@ package btpingo
 // canonical set below covers the errors this package's own middleware
 // and handlers produce; callers may declare their own codes as needed,
 // but should keep the shape — clients are expected to switch on `code`, not on
-// the human-readable `message`.
+// the human-readable `message`. The package documentation's "Domain error
+// codes" section gives the rules for a service's own codes.
 type ErrorCode string
 
 const (
