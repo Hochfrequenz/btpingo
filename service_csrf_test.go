@@ -500,6 +500,13 @@ func Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent(t *tes
 			then.AssertThat(t, btpingo.Retryable(resp, err), is.True())
 			then.AssertThat(t, mutating.Load(), is.EqualTo(int32(0)))
 			then.AssertThat(t, hits.Load(), is.EqualTo(c.wantHits))
+
+			// A failed fetch caches nothing: the next call fetches again.
+			_, err = svc.CallOnPremiseMutating(context.Background(), "D",
+				http.MethodPost, "/x", nil, bytes.NewReader([]byte(`{}`)))
+			then.AssertThat(t, err, is.Not(is.Nil()))
+			then.AssertThat(t, mutating.Load(), is.EqualTo(int32(0)))
+			then.AssertThat(t, hits.Load(), is.EqualTo(2*c.wantHits))
 		})
 	}
 }

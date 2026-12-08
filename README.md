@@ -63,11 +63,11 @@ On a 401, `CallOnPremise` drops the cached connectivity token and destination. A
 
 Handlers should depend on the `OnPremCaller` (reads) or `OnPremMutator` (writes with CSRF) interface, not on `*Service`. Then a test can pass a one-method fake.
 
-Choose the interface by the call's effect, not by its HTTP verb. A POST that only reads, for example because its input does not fit in a URL, goes through `CallOnPremise`: it accepts any method and body and runs no CSRF handshake. `CallOnPremiseMutating` always fetches a CSRF token first (once per destination, then cached until SAP asks for a new one), with a GET on `WithCSRFFetchPath` (default `/sap/bc/adt/discovery`). If that fetch fails, the call is never sent and the error classifies as `transport_error`, which reads like a network fault. The fetch fails when:
+Choose the interface by the call's effect, not by its HTTP verb. A POST that only reads, for example because its input does not fit in a URL, goes through `CallOnPremise`: it accepts any method and body and runs no CSRF handshake. `CallOnPremiseMutating` always fetches a CSRF token first (once per destination, then cached until SAP asks for a new one), with a GET on `WithCSRFFetchPath` (default `/sap/bc/adt/discovery`). If the fetch gets a non-2xx answer or no token, the call is never sent and the error classifies as `transport_error`, which reads like a network fault, and `Retryable` accepts it (a fetch that times out or is canceled keeps its own kind). This happens when:
 
 - the fetch answers 2xx without an `X-CSRF-Token` header, i.e. the ICF node issues no token (to be expected when its CSRF protection is switched off; inferred, not measured);
 - the fetch path does not exist on that node (the default exists only where ADT is served);
-- the fetch is rejected with 401, for instance because it reached a SAP client the technical user does not exist in. Like any body-less 401 it is replayed once unless `WithRetry401(false)` is set, so a wrong password costs two failed logons per fetch.
+- the fetch is rejected with 401, for instance because it reached a SAP client the technical user does not exist in. Like any body-less 401 it is replayed once unless `WithRetry401(false)` is set, so a wrong password costs two failed logons per fetch. A failed fetch caches nothing, so that repeats on every mutating call.
 
 Point `WithCSRFFetchPath` at the cheapest GET on the same ICF node as the mutating endpoints, and make sure the fetch reaches the right client. A `sap-client` written into the fetch path applies to every destination of the `Service`.
 

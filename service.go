@@ -47,9 +47,10 @@ type OnPremCaller interface {
 // token for its destination (the first one, and any after a failed
 // fetch or a CSRF 403) runs the CSRF token fetch first, and if the fetch
 // fails the call fails without being sent (see
-// Service.CallOnPremiseMutating). Against an ICF node that issues no
-// token (as to be expected with CSRF protection switched off), every
-// call through this interface fails. A read sent with POST belongs on
+// Service.CallOnPremiseMutating). If the fetch path issues no token (as
+// is to be expected, inferred and not measured, when it is served by an
+// ICF node with CSRF protection switched off), every call through this
+// interface fails. A read sent with POST belongs on
 // OnPremCaller; see there.
 //
 // Handlers that mix reads and writes declare a composite interface
@@ -104,7 +105,8 @@ const DefaultUserAgent = "btpingo"
 // bootstrap endpoint because ADT is the most common target for
 // mutating on-prem calls. Override with WithCSRFFetchPath if
 // the destination doesn't route /sap/bc/adt/* — a bare GET against
-// a REST endpoint on the same ICF node works too.
+// a REST endpoint on the same ICF node works too, provided that node
+// answers the fetch with a token (see CallOnPremiseMutating).
 const DefaultCSRFFetchPath = "/sap/bc/adt/discovery"
 
 // DefaultOnPremResponseSizeLimit caps how much of an on-prem response
@@ -412,7 +414,7 @@ func (s *Service) invalidateOn401(destName string) {
 // the mutating call is never sent, when
 //
 //   - the fetch answers with a non-2xx status: the fetch path does not
-//     exist on this destination's ICF node (the default
+//     exist on the system behind this destination (the default
 //     DefaultCSRFFetchPath exists only where ADT is served), or the
 //     fetch is rejected with 401, for instance because it reached a
 //     client the technical user does not exist in;
@@ -429,6 +431,8 @@ func (s *Service) invalidateOn401(destName string) {
 // The fetch is a body-less GET through CallOnPremise, so a 401 on it is
 // replayed once unless WithRetry401(false) is set: two failed logons
 // per fetch against a Basic-auth destination with a wrong password.
+// A failed fetch caches nothing, so every later mutating call fetches
+// again and pays the same again.
 // Point WithCSRFFetchPath at the cheapest GET on the same ICF node as
 // the mutating endpoints. The fetch logs the user on like any call, so
 // it must reach the right SAP client: a sap-client in the fetch path is
