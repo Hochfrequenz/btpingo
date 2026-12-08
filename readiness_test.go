@@ -216,7 +216,7 @@ func Test_Readiness_ConcurrentRequestsShareOneProbe(t *testing.T) {
 	var entered sync.WaitGroup
 	entered.Add(n)
 	r := btpingo.NewReadiness(f.probe, btpingo.WithReadinessClock(clock),
-		btpingo.WithGate(func() error { entered.Done(); return nil }))
+		btpingo.WithReadinessGate(func() error { entered.Done(); return nil }))
 
 	start := make(chan struct{})
 	var spawned, done sync.WaitGroup
@@ -337,8 +337,8 @@ func Test_Readiness_ProbeCarriesItsOwnDeadline(t *testing.T) {
 		want time.Duration
 	}{
 		{"default", nil, btpingo.DefaultReadinessProbeTimeout},
-		{"option", []btpingo.ReadinessOption{btpingo.WithProbeTimeout(2 * time.Second)}, 2 * time.Second},
-		{"zero resets", []btpingo.ReadinessOption{btpingo.WithProbeTimeout(0)}, btpingo.DefaultReadinessProbeTimeout},
+		{"option", []btpingo.ReadinessOption{btpingo.WithReadinessProbeTimeout(2 * time.Second)}, 2 * time.Second},
+		{"zero resets", []btpingo.ReadinessOption{btpingo.WithReadinessProbeTimeout(0)}, btpingo.DefaultReadinessProbeTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeProbe{}
@@ -361,7 +361,7 @@ func Test_Readiness_HungProbeDegradesAtTheProbeTimeout(t *testing.T) {
 	never := make(chan struct{})
 	t.Cleanup(func() { close(never) })
 	f := &fakeProbe{block: never}
-	r := btpingo.NewReadiness(f.probe, btpingo.WithProbeTimeout(50*time.Millisecond))
+	r := btpingo.NewReadiness(f.probe, btpingo.WithReadinessProbeTimeout(50*time.Millisecond))
 
 	got := make(chan int, 1)
 	go func() { got <- serve(r, http.MethodGet).Code }()
@@ -400,7 +400,7 @@ func Test_Readiness_GateAnswersNotReadyWithoutProbingAndDropsTheCache(t *testing
 	var gateErr error
 	gate := func() error { mu.Lock(); defer mu.Unlock(); return gateErr }
 	setGate := func(err error) { mu.Lock(); defer mu.Unlock(); gateErr = err }
-	r := btpingo.NewReadiness(f.probe, btpingo.WithGate(gate))
+	r := btpingo.NewReadiness(f.probe, btpingo.WithReadinessGate(gate))
 
 	then.AssertThat(t, serve(r, http.MethodGet).Code, is.EqualTo(http.StatusOK))
 	then.AssertThat(t, f.callCount(), is.EqualTo(1))
@@ -534,7 +534,7 @@ func Test_Readiness_WaitIsBoundedEvenIfTheProbeIgnoresItsContext(t *testing.T) {
 	never := make(chan struct{})
 	t.Cleanup(func() { close(never) })
 	f := &fakeProbe{block: never, ignoreCtx: true}
-	r := btpingo.NewReadiness(f.probe, btpingo.WithProbeTimeout(50*time.Millisecond))
+	r := btpingo.NewReadiness(f.probe, btpingo.WithReadinessProbeTimeout(50*time.Millisecond))
 
 	got := make(chan int, 1)
 	go func() { got <- serve(r, http.MethodGet).Code }()
@@ -550,7 +550,7 @@ func Test_Readiness_WaitIsBoundedEvenIfTheProbeIgnoresItsContext(t *testing.T) {
 // must still return, and the failure must be cached.
 func Test_Readiness_GoexitInTheProbeIsCachedAsNotReady(t *testing.T) {
 	f := &fakeProbe{goexit: true}
-	r := btpingo.NewReadiness(f.probe, btpingo.WithProbeTimeout(50*time.Millisecond))
+	r := btpingo.NewReadiness(f.probe, btpingo.WithReadinessProbeTimeout(50*time.Millisecond))
 
 	got := make(chan int, 1)
 	go func() { got <- serve(r, http.MethodGet).Code }()
@@ -582,7 +582,7 @@ func Test_Readiness_RequestJoiningAnEndedOutdatedProbeGetsNotReady(t *testing.T)
 	entered := make(chan struct{}, 4) // the gate doubles as "a request started"
 	var hookOnce sync.Once
 	r = btpingo.NewReadiness(f.probe,
-		btpingo.WithGate(func() error { entered <- struct{}{}; return nil }),
+		btpingo.WithReadinessGate(func() error { entered <- struct{}{}; return nil }),
 		btpingo.WithReadinessAfterProbe(func() {
 			hookOnce.Do(func() {
 				// In the window: probe ended, key still held. This request

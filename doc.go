@@ -89,7 +89,7 @@
 //
 //   - [Readiness], [NewReadiness], [*Readiness.ServeHTTP], [*Readiness.Ready],
 //     [*Readiness.Invalidate] — a cached, singleflighted /readyz handler for the on-prem chain
-//   - [ReadinessOption], [WithReadinessTTL], [WithProbeTimeout], [WithGate]
+//   - [ReadinessOption], [WithReadinessTTL], [WithReadinessProbeTimeout], [WithReadinessGate]
 //   - [DefaultReadinessTTL], [DefaultReadinessProbeTimeout]
 //
 // ## On-prem failure classification
@@ -97,7 +97,7 @@
 //   - [OnPremFailureKind] — typed classifier; stable wire format
 //   - [OnPremFailureDestinationNotFound], [OnPremFailureResponseTooLarge],
 //     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport],
-//     [OnPremFailureSAPClientConflict]
+//     [OnPremFailureSAPClientConflict], [OnPremFailureLogonRejected]
 //   - [ClassifyOnPremError] — (kind, detail) for error envelopes (err path)
 //   - [RecommendedStatus], [StatusClientClosedRequest] — recommended HTTP status per kind
 //   - [Origin401], [Origin401Kind] ([Origin401None], [Origin401OnPrem], [Origin401Proxy]) —
@@ -114,11 +114,11 @@
 //   - [LogonBreaker], [NewLogonBreaker], [WithLogonBreaker], [*Service.LogonBreaker]
 //   - [*LogonBreaker.Wrap], [*LogonBreaker.Guard], [*LogonBreaker.Gate], [*LogonBreaker.Paused], [*LogonBreaker.State]
 //   - [LogonGate] — what a readiness check needs
-//   - [BreakerOption], [WithBreakerInterval], [WithLatchAfter], [WithVerdict],
+//   - [BreakerOption], [WithBreakerInterval], [WithBreakerLatchAfter], [WithBreakerVerdict],
 //     [WithBreakerNow], [WithBreakerCallTimeout]
 //   - [Verdict], [DefaultVerdict], [PeekBody], [BreakerState]
 //   - [ErrLogonRejected], [ErrLogonUnverified], [OnPremFailureLogonRejected], [CodeSAPLogonRejected]
-//   - [DefaultBreakerInterval], [DefaultLatchAfter], [ProbeRetryCap]
+//   - [DefaultBreakerInterval], [DefaultBreakerLatchAfter], [BreakerProbeRetryCap]
 //
 // # Conservative retries
 //

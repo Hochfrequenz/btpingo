@@ -49,11 +49,11 @@ import (
 //     [ErrLogonRejected]; one probe call is let through per interval
 //     ([WithBreakerInterval], default [DefaultBreakerInterval]). An
 //     accepted probe closes the breaker.
-//   - LATCHED: after [WithLatchAfter] consecutive rejected probes
+//   - LATCHED: after [WithBreakerLatchAfter] consecutive rejected probes
 //     (default 1), no more probes until the process restarts.
 //
 // Which answer means what is the [Verdict] of a response; see
-// [DefaultVerdict] and [WithVerdict]. Only a rejection opens the breaker
+// [DefaultVerdict] and [WithBreakerVerdict]. Only a rejection opens the breaker
 // and only an accepted probe closes it. A [VerdictProxyUnauthorized]
 // (a 401 without a challenge, most likely the proxy rejecting a stale
 // bearer) does not count as a failed logon on its own, with two
@@ -69,7 +69,7 @@ import (
 //
 // A probe or verifier that learns nothing (an error, a timeout, an
 // answer with [VerdictNone]) is not a verdict. The next probe is due
-// after min(interval, [ProbeRetryCap]), never at once, so a flapping
+// after min(interval, [BreakerProbeRetryCap]), never at once, so a flapping
 // chain cannot turn every request into a probe. While UNVERIFIED, the
 // next waiting call simply becomes the verifier, with one exception:
 // after a verifier that ran into the breaker's own call timeout (not its
@@ -79,7 +79,7 @@ import (
 //
 // Under [DefaultVerdict] only a 2xx or a 401 ends UNVERIFIED: an app
 // whose first answers are mostly other statuses stays serialised (one
-// call at a time) until one arrives. Supply a [WithVerdict] that accepts
+// call at a time) until one arrives. Supply a [WithBreakerVerdict] that accepts
 // the backend's own error answers if that matters.
 //
 // The probe and the verifier are detached from their caller's
@@ -94,7 +94,7 @@ import (
 //
 // Per process start AND per app instance (the state is in memory, so
 // every instance and every restart has its own budget), one wrong
-// password costs at most, with a latch of L ([WithLatchAfter]):
+// password costs at most, with a latch of L ([WithBreakerLatchAfter]):
 //
 //   - from startup (UNVERIFIED): 1 + L, since only one call at a time
 //     verifies; 3 + L if something strips the WWW-Authenticate challenge,
@@ -119,7 +119,7 @@ import (
 // logon shrink the margin. The bounds count answered attempts: a probe
 // or verifier whose logon failed at SAP but whose answer was lost (a
 // timeout or a reset connection) is not seen as a rejection. Such a
-// probe recurs every min(interval, ProbeRetryCap); while UNVERIFIED the
+// probe recurs every min(interval, BreakerProbeRetryCap); while UNVERIFIED the
 // next waiting call becomes the verifier at once (after the breaker's
 // own timeout: after the gap), so lost answers are not bounded by time.
 //
@@ -141,7 +141,7 @@ import (
 // [LogonGate] interface) before its own cache and probe, and drops a
 // cached "ready" while it is non-nil; once a probe is due both are nil,
 // so the readiness call can be that probe. With this package's readiness
-// handler that is NewReadiness(probe, WithGate(b.Gate)). A huma handler
+// handler that is NewReadiness(probe, WithReadinessGate(b.Gate)). A huma handler
 // answers a refused call with humapingo.Error(ctx, 503,
 // CodeSAPLogonRejected, ...); [RecommendedStatus] returns 503 for
 // [OnPremFailureLogonRejected]. Handlers map
@@ -168,15 +168,15 @@ type LogonBreaker struct {
 // before it lets one probe through.
 const DefaultBreakerInterval = 15 * time.Minute
 
-// DefaultLatchAfter is the default number of consecutive rejected probes
+// DefaultBreakerLatchAfter is the default number of consecutive rejected probes
 // that latch a [LogonBreaker]. 1 is the only value that keeps every
 // startup case below SAP's default login/fails_to_user_lock of 5; see
 // the bounds in the LogonBreaker documentation.
-const DefaultLatchAfter = 1
+const DefaultBreakerLatchAfter = 1
 
-// ProbeRetryCap caps the pause after a probe that learned nothing: the
-// next probe is due after min(interval, ProbeRetryCap).
-const ProbeRetryCap = time.Minute
+// BreakerProbeRetryCap caps the pause after a probe that learned nothing: the
+// next probe is due after min(interval, BreakerProbeRetryCap).
+const BreakerProbeRetryCap = time.Minute
 
 // proxyRunLimit is how many proxy-classified 401s in a row open the
 // breaker anyway. If something strips the challenge, every logon
@@ -241,7 +241,7 @@ func (v Verdict) String() string {
 // [VerdictRejected] otherwise; everything else, 403 included, is
 // [VerdictNone]. btpingo cannot tell an application's own 403 from a
 // deactivated node's, so pausing on a 403 is left to a product's own
-// verdict ([WithVerdict]).
+// verdict ([WithBreakerVerdict]).
 func DefaultVerdict(resp *http.Response) Verdict {
 	switch {
 	case resp == nil:
@@ -309,8 +309,8 @@ func WithBreakerInterval(d time.Duration) BreakerOption {
 	return func(b *LogonBreaker) { b.interval = d }
 }
 
-// WithLatchAfter sets how many consecutive rejected probes latch the
-// breaker. Values below 1 reset to DefaultLatchAfter (1).
+// WithBreakerLatchAfter sets how many consecutive rejected probes latch the
+// breaker. Values below 1 reset to DefaultBreakerLatchAfter (1).
 //
 // Read the bounds in the [LogonBreaker] documentation before raising it:
 // one wrong password costs up to 1 + n failed logons per start and
@@ -319,7 +319,7 @@ func WithBreakerInterval(d time.Duration) BreakerOption {
 // 5 on the stripped-challenge path, and n >= 3 locks the user from
 // startup. Raise it only after reading the parameter in RZ11 (and the
 // user's security policy) and keeping 3 + n below it.
-func WithLatchAfter(n int) BreakerOption {
+func WithBreakerLatchAfter(n int) BreakerOption {
 	return func(b *LogonBreaker) { b.latchAfter = n }
 }
 
@@ -329,7 +329,7 @@ func WithBreakerNow(now func() time.Time) BreakerOption {
 	return func(b *LogonBreaker) { b.now = now }
 }
 
-// WithVerdict replaces [DefaultVerdict]. Use it when the system's own
+// WithBreakerVerdict replaces [DefaultVerdict]. Use it when the system's own
 // answers say more than status and headers: for example, accept any
 // non-401 answer that carries the backend's own error body (only the
 // backend writes it, so ICF let the request in), and return
@@ -340,7 +340,7 @@ func WithBreakerNow(now func() time.Time) BreakerOption {
 // recycled" signal, which CallOnPremiseMutating handles with a token
 // re-fetch): that answer is always VerdictNone, so a pausing 403 rule
 // cannot open the breaker on it.
-func WithVerdict(f func(*http.Response) Verdict) BreakerOption {
+func WithBreakerVerdict(f func(*http.Response) Verdict) BreakerOption {
 	return func(b *LogonBreaker) { b.verdict = f }
 }
 
@@ -364,7 +364,7 @@ func NewLogonBreaker(opts ...BreakerOption) *LogonBreaker {
 		b.interval = DefaultBreakerInterval
 	}
 	if b.latchAfter < 1 {
-		b.latchAfter = DefaultLatchAfter
+		b.latchAfter = DefaultBreakerLatchAfter
 	}
 	if b.now == nil {
 		b.now = time.Now
@@ -389,7 +389,7 @@ func (b *LogonBreaker) timeoutOr(fallback time.Duration) time.Duration {
 }
 
 // PeekBody reads up to limit bytes of resp.Body and puts them back, so
-// the caller still reads the whole body. For a [WithVerdict] function
+// the caller still reads the whole body. For a [WithBreakerVerdict] function
 // that needs to look at an error body. The returned error is the read
 // error, if any; the body then yields the bytes read and the same error.
 func PeekBody(resp *http.Response, limit int64) ([]byte, error) {
@@ -744,7 +744,7 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 			// While open only the probe is admitted (stale answers were
 			// discarded above), so this answered the probe. It counts
 			// whatever opened the breaker: a stripped challenge on the
-			// probe must not let one probe per ProbeRetryCap through.
+			// probe must not let one probe per BreakerProbeRetryCap through.
 			if d.proxyRun >= proxyRunLimit || d.open {
 				rejected, fallback = true, true
 			}
@@ -813,14 +813,14 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 	case t.probe:
 		// Learned nothing: free the slot, but not a probe again at once.
 		d.probing = false
-		d.nextProbe = now.Add(min(interval, ProbeRetryCap))
+		d.nextProbe = now.Add(min(interval, BreakerProbeRetryCap))
 	}
 	if t.verifier {
 		d.verifying = false
 		if !d.verified && timedOut {
 			// Ran into the call timeout: refuse for a short gap rather than
 			// queue calls behind successive verifiers.
-			d.nextVerifier = now.Add(min(interval, ProbeRetryCap))
+			d.nextVerifier = now.Add(min(interval, BreakerProbeRetryCap))
 		}
 		close(d.wake)
 		d.wake = make(chan struct{})
