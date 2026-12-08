@@ -86,12 +86,15 @@
 //
 //   - [OnPremFailureKind] — typed classifier; stable wire format
 //   - [OnPremFailureDestinationNotFound], [OnPremFailureResponseTooLarge],
-//     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport]
+//     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport],
+//     [OnPremFailureSAPClientConflict]
 //   - [ClassifyOnPremError] — (kind, detail) for error envelopes (err path)
 //   - [RecommendedStatus], [StatusClientClosedRequest] — recommended HTTP status per kind
 //   - [Origin401], [Origin401Kind] ([Origin401None], [Origin401OnPrem], [Origin401Proxy]) —
 //     where a 401 response came from (response path, heuristic)
 //   - [WithRetry401] — switch off the single replay after a 401
+//   - [WithSAPClient], [ErrSAPClientConflict] — send sap-client on every
+//     on-prem request to a destination, CSRF fetch included
 //   - [OnPremNon2xxDetail] — stable detail string for the non-2xx-from-SAP path
 //   - [IsClientGone], [StatusClientClosedRequest] — a Canceled error from a
 //     client that disconnected, which is not an error to log or a 5xx to count

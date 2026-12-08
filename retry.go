@@ -32,7 +32,8 @@ type RetryPolicy struct {
 // Retryable reports whether an attempt is worth repeating: a plain transport
 // error classified by [ClassifyOnPremError], or an HTTP 502 or 503 without an
 // error. Timeouts (including net.Error timeouts), cancellation, missing
-// destinations, oversized responses, and all other statuses are not retried.
+// destinations, oversized responses, a caller-supplied sap-client
+// ([ErrSAPClientConflict]), and all other statuses are not retried.
 // It neither reads nor closes resp.Body and does not inspect application codes.
 func Retryable(resp *http.Response, err error) bool {
 	if err != nil {

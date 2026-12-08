@@ -54,7 +54,8 @@ var ErrDestinationNotFound = errors.New("destination not found")
 // Destination is the subset of a Destination-service record this library
 // reads. Additional Destination-service properties (sap-client, WebIDEUsage,
 // etc.) are intentionally dropped: callers that need them can re-fetch the
-// raw JSON or extend this struct.
+// raw JSON or extend this struct. To send a client on every call, use
+// WithSAPClient.
 type Destination struct {
 	Name                     string    `json:"Name"`
 	Type                     string    `json:"Type"`
