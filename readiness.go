@@ -97,10 +97,13 @@ func WithGate(gate func() error) ReadinessOption {
 //     as "not ready" instead of crashing the process;
 //   - an optional gate (WithGate) answers "not ready" without probing.
 //
-// Probe failures are logged at ERROR with the error, once per probe;
-// since failures are cached, that is normally at most once per TTL. Keep the platform health check on a dependency-free endpoint
-// (e.g. /healthz): a health check that depends on SAP turns a Cloud
-// Connector outage into app restarts.
+// At most one probe runs at a time, also across Invalidate. Probe
+// failures are logged at ERROR with the error, once per probe; since
+// failures are cached, that is normally at most once per TTL.
+//
+// Keep the platform health check on a dependency-free endpoint (e.g.
+// /healthz): a health check that depends on SAP turns a Cloud Connector
+// outage into app restarts.
 //
 // GET and HEAD are answered; other methods get 405. A Readiness must be
 // created with NewReadiness and is safe for concurrent use.
@@ -110,11 +113,13 @@ type Readiness struct {
 
 	group singleflight.Group
 
-	mu        sync.Mutex
-	gen       uint64 // bumped by every drop of the cache
-	checkedAt time.Time
-	ready     bool
-	cached    bool
+	mu         sync.Mutex
+	gen        uint64 // bumped by every drop of the cache
+	running    bool   // a probe is running
+	runningGen uint64 // gen at the start of the running probe
+	checkedAt  time.Time
+	ready      bool
+	cached     bool
 }
 
 // NewReadiness returns a Readiness that runs probe at most once per TTL
@@ -171,15 +176,24 @@ func (r *Readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // Ready reports whether the chain is ready, with the same gate, cache,
 // shared probe and detachment as ServeHTTP. Use it to feed another
 // health protocol (e.g. a gRPC health service). It returns false when
-// ctx ends before the shared probe does; the probe still completes and
-// fills the cache.
+// ctx ends before the shared probe does (the probe still completes and
+// fills the cache), and after waiting the probe timeout plus one second.
 func (r *Readiness) Ready(ctx context.Context) bool {
 	if r.opts.gate != nil && r.opts.gate() != nil {
 		r.Invalidate()
 		return false
 	}
-	if ready, fresh := r.cachedResult(); fresh {
+	ready, fresh, outdatedRunning := r.cacheState()
+	if fresh {
 		return ready
+	}
+	if outdatedRunning {
+		// A probe from before the last drop of the cache is still
+		// running. Its answer is outdated, and starting a second probe
+		// next to it would let repeated drops (Invalidate, a flapping
+		// gate) multiply the calls against a hanging backend. Not ready
+		// until it ends; the next request after that probes.
+		return false
 	}
 
 	// DoChan and a select, not Do: a waiter whose request ends leaves at
@@ -204,21 +218,22 @@ func (r *Readiness) Ready(ctx context.Context) bool {
 	}
 }
 
-// Invalidate drops the cached result, so the next request probes. A
-// probe already in flight does not refill the cache, and later requests
-// do not join it; only the requests already waiting on it get its result.
+// Invalidate drops the cached result, so that the next request probes.
+// A probe already running does not refill the cache, and its answer goes
+// only to the requests already waiting for it; until it ends, later
+// requests answer "not ready" without starting a second probe.
 func (r *Readiness) Invalidate() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cached = false
 	r.gen++
-	r.group.Forget(readinessFlightKey)
 }
 
 // runProbe runs one probe inside the singleflight flight and caches its
 // result.
 func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
-	gen := r.generation()
+	gen := r.startProbe()
+	defer r.endProbe()
 	returned := false
 	// With DoChan, singleflight re-panics on a fresh goroutine that no
 	// recover can reach, which ends the process. So a panic is recovered
@@ -254,21 +269,38 @@ func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
 	return err == nil
 }
 
-func (r *Readiness) generation() uint64 {
+// startProbe marks a probe as running and returns the generation it
+// belongs to.
+func (r *Readiness) startProbe() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.running, r.runningGen = true, r.gen
 	return r.gen
 }
 
-// cachedResult reports the last result and whether it is still within
-// the TTL. A result exactly TTL old is stale.
-func (r *Readiness) cachedResult() (ready, fresh bool) {
+func (r *Readiness) endProbe() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.running = false
+}
+
+// cacheState reports the cached result, whether it is still within the
+// TTL (a result exactly TTL old is stale), and whether a probe from
+// before the last drop of the cache is still running.
+func (r *Readiness) cacheState() (ready, fresh, outdatedRunning bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	outdatedRunning = r.running && r.runningGen != r.gen
 	if !r.cached || r.opts.now().Sub(r.checkedAt) >= r.opts.ttl {
-		return false, false
+		return false, false, outdatedRunning
 	}
-	return r.ready, true
+	return r.ready, true, outdatedRunning
+}
+
+// cachedResult reports the cached result and whether it is fresh.
+func (r *Readiness) cachedResult() (ready, fresh bool) {
+	ready, fresh, _ = r.cacheState()
+	return ready, fresh
 }
 
 // store caches a result unless the cache was dropped after the probe

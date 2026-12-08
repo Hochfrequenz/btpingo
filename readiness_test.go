@@ -492,10 +492,11 @@ func Test_Readiness_NilProbePanics(t *testing.T) {
 	btpingo.NewReadiness(nil)
 }
 
-// Requests after Invalidate must not join a probe that started before it:
-// the probe's answer is outdated, e.g. a logon breaker opened and closed
-// again while it ran.
-func Test_Readiness_RequestAfterInvalidateDoesNotJoinTheOldProbe(t *testing.T) {
+// Requests after Invalidate must neither join a probe that started before
+// it (its answer is outdated, e.g. a logon breaker opened and closed again
+// while it ran) nor start a second probe next to it: repeated drops would
+// otherwise multiply the calls against a hanging backend.
+func Test_Readiness_RequestAfterInvalidateNeitherJoinsNorDuplicatesTheOldProbe(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	free := func() { once.Do(func() { close(release) }) }
@@ -510,18 +511,20 @@ func Test_Readiness_RequestAfterInvalidateDoesNotJoinTheOldProbe(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no probe started")
 	}
-	r.Invalidate()
 
-	second := make(chan int, 1)
-	go func() { second <- serve(r, http.MethodGet).Code }()
-	select {
-	case <-f.arrived:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the request after Invalidate joined the old probe")
+	for range 3 {
+		r.Invalidate()
+		then.AssertThat(t, serve(r, http.MethodGet).Code, is.EqualTo(http.StatusServiceUnavailable))
 	}
+	then.AssertThat(t, f.callCount(), is.EqualTo(1))
+
 	free()
-	then.AssertThat(t, <-first, is.EqualTo(http.StatusOK))
-	then.AssertThat(t, <-second, is.EqualTo(http.StatusOK))
+	then.AssertThat(t, <-first, is.EqualTo(http.StatusOK)) // its own waiter still gets the answer
+	_, fresh := r.CachedResult()
+	then.AssertThat(t, fresh, is.False())
+
+	// The old probe has ended: the next request probes afresh.
+	then.AssertThat(t, serve(r, http.MethodGet).Code, is.EqualTo(http.StatusOK))
 	then.AssertThat(t, f.callCount(), is.EqualTo(2))
 }
 
