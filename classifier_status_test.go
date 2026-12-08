@@ -67,8 +67,10 @@ func Test_RecommendedStatus_ComposesWithClassifier(t *testing.T) {
 		{errors.New("dial tcp: connection refused"), http.StatusBadGateway},
 	}
 	for _, c := range cases {
-		kind, _ := btpingo.ClassifyOnPremError(c.err)
-		then.AssertThat(t, btpingo.RecommendedStatus(kind), is.EqualTo(c.want))
+		t.Run(c.err.Error(), func(t *testing.T) {
+			kind, _ := btpingo.ClassifyOnPremError(c.err)
+			then.AssertThat(t, btpingo.RecommendedStatus(kind), is.EqualTo(c.want))
+		})
 	}
 }
 

@@ -39,10 +39,13 @@ const StatusClientClosedRequest = 499
 //     a message that names the remedy; the classifier's own detail string
 //     cannot, because only the service knows which levers its API has.
 //     Log at INFO: nothing is broken.
-//   - timeout is the service's own deadline running out while the on-prem
-//     system was still working, so 504. Clients should back off rather
-//     than retry immediately: the on-prem side usually keeps running the
-//     abandoned work.
+//   - timeout means a deadline on some leg of the call ran out: the
+//     on-prem request itself, or the token fetch or destination lookup
+//     before it, so 504. Clients should back off rather than retry
+//     immediately: when it was the on-prem leg, the on-prem side usually
+//     keeps running the abandoned work. (A network timeout that does not
+//     wrap context.DeadlineExceeded, e.g. some dial timeouts, classifies
+//     as transport_error and so gets 502.)
 //   - canceled means the caller's context was cancelled, normally because
 //     the client hung up. Nobody reads the status; 499 is for the access
 //     log. Log at INFO and, where the framework allows, write no body.
@@ -58,12 +61,19 @@ const StatusClientClosedRequest = 499
 // in practice define their own codes (for example "upstream_timeout" and
 // "response_too_large", the latter matching the kind's own wire string).
 //
+// The two INFO rows cannot be produced through
+// [github.com/hochfrequenz/btpingo/ginpingo.AbortError] as it stands: it
+// logs every non-nil error at ERROR and always writes an envelope. Until
+// it learns to tell a gone client apart, log those rows at INFO yourself
+// and pass a nil error to AbortError (or, for canceled, write nothing).
+//
 // The non-2xx path (the on-prem system answered, with an error status) is
 // not covered here: see [OnPremNon2xxDetail].
 //
 // RecommendedStatus returns 0 for the empty kind (which [ClassifyOnPremError]
 // returns for a nil error), and 502 for a kind it does not know, matching
-// the classifier's own default branch.
+// the classifier's own default branch. Guard against the 0 before passing
+// the result to a response writer: net/http panics on WriteHeader(0).
 func RecommendedStatus(kind OnPremFailureKind) int {
 	switch kind {
 	case "":

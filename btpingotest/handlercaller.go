@@ -101,6 +101,13 @@ func WithResponseSizeLimit(bytes int64) HandlerCallerOption {
 	}
 }
 
+// OnPremResponseSizeLimit returns the effective response-body cap, like
+// (*btpingo.Service).OnPremResponseSizeLimit: the WithResponseSizeLimit
+// value, or btpingo.DefaultOnPremResponseSizeLimit. With it, code that
+// sizes a backstop from the caller's limit behaves the same against this
+// double as against a Service.
+func (c *HandlerCaller) OnPremResponseSizeLimit() int64 { return c.limit }
+
 // WithUserAgent sets the User-Agent sent when the caller supplies none,
 // like btpingo.WithUserAgent. An empty value keeps the default.
 func WithUserAgent(ua string) HandlerCallerOption {

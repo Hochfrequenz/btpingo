@@ -295,7 +295,9 @@ func (s *Service) Authenticators() *AuthenticatorRegistry { return s.authenticat
 // DefaultOnPremResponseSizeLimit. A backstop pinned to the default would
 // silently become the lower limit the day the option raises it. Handlers
 // that depend on OnPremCaller can reach it without depending on *Service
-// through a one-method interface of their own:
+// through a one-method interface of their own (btpingotest.HandlerCaller
+// implements it too; a decorator around *Service must forward it, or the
+// assertion below falls back to the default):
 //
 //	type sizeLimiter interface{ OnPremResponseSizeLimit() int64 }
 //

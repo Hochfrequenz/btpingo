@@ -370,3 +370,12 @@ func Test_HandlerCaller_NoBodyAndImplicitStatus(t *testing.T) {
 	then.AssertThat(t, resp.StatusCode, is.EqualTo(http.StatusOK))
 	then.AssertThat(t, n, is.EqualTo(int64(0)))
 }
+
+// OnPremResponseSizeLimit mirrors the Service accessor: default without
+// the option, the option's value with it, default again for zero.
+func Test_HandlerCaller_OnPremResponseSizeLimit(t *testing.T) {
+	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	then.AssertThat(t, newCaller(t, h).OnPremResponseSizeLimit(), is.EqualTo(btpingo.DefaultOnPremResponseSizeLimit))
+	then.AssertThat(t, newCaller(t, h, btpingotest.WithResponseSizeLimit(40<<20)).OnPremResponseSizeLimit(), is.EqualTo(int64(40<<20)))
+	then.AssertThat(t, newCaller(t, h, btpingotest.WithResponseSizeLimit(0)).OnPremResponseSizeLimit(), is.EqualTo(btpingo.DefaultOnPremResponseSizeLimit))
+}
