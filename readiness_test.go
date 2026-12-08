@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,8 @@ type fakeProbe struct {
 	err         error
 	panicWith   any
 	block       chan struct{} // if non-nil, the probe waits for it (or for ctx)
+	ignoreCtx   bool          // if true, block ignores ctx
+	goexit      bool          // if true, the probe calls runtime.Goexit
 	arrived     chan struct{} // if non-nil, signalled once per call on entry
 	ctxErrStart error
 	ctxErrEnd   error
@@ -42,13 +45,18 @@ func (f *fakeProbe) probe(ctx context.Context) error {
 	f.calls++
 	f.ctxErrStart = ctx.Err()
 	f.deadline, f.hasDeadline = ctx.Deadline()
-	block, arrived, err, p := f.block, f.arrived, f.err, f.panicWith
+	block, arrived, err, p, ignore, goexit := f.block, f.arrived, f.err, f.panicWith, f.ignoreCtx, f.goexit
 	f.mu.Unlock()
 
 	if arrived != nil {
 		arrived <- struct{}{}
 	}
-	if block != nil {
+	if goexit {
+		runtime.Goexit()
+	}
+	if block != nil && ignore {
+		<-block
+	} else if block != nil {
 		select {
 		case <-block:
 		case <-ctx.Done():
@@ -194,7 +202,21 @@ func Test_Readiness_ConcurrentRequestsShareOneProbe(t *testing.T) {
 	const n = 8
 	release := make(chan struct{})
 	f := &fakeProbe{block: release, arrived: make(chan struct{}, n)}
-	r := btpingo.NewReadiness(f.probe)
+	// A clock that is always a TTL later, so the cache never answers: a
+	// latecomer can only be absorbed by the shared probe. The gate counts
+	// the requests that got as far as the probe.
+	var clockMu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(btpingo.DefaultReadinessTTL)
+		return now
+	}
+	var entered sync.WaitGroup
+	entered.Add(n)
+	r := btpingo.NewReadiness(f.probe, btpingo.WithReadinessClock(clock),
+		btpingo.WithGate(func() error { entered.Done(); return nil }))
 
 	start := make(chan struct{})
 	var spawned, done sync.WaitGroup
@@ -218,6 +240,7 @@ func Test_Readiness_ConcurrentRequestsShareOneProbe(t *testing.T) {
 		close(release)
 		t.Fatal("no probe started")
 	}
+	entered.Wait()
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if c := f.callCount(); c != 1 {
@@ -319,9 +342,9 @@ func Test_Readiness_ProbeCarriesItsOwnDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeProbe{}
-			// A request deadline far beyond the probe's: the probe must not
-			// inherit it.
-			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			// A request deadline shorter than the probe's: a probe that
+			// inherited the request context would carry this one instead.
+			ctx, cancel := context.WithTimeout(context.Background(), tc.want/2)
 			defer cancel()
 			before := time.Now()
 			serveCtx(ctx, btpingo.NewReadiness(f.probe, tc.opts...), http.MethodGet)
@@ -467,4 +490,76 @@ func Test_Readiness_DefaultsAreConsistent(t *testing.T) {
 func Test_Readiness_NilProbePanics(t *testing.T) {
 	defer func() { then.AssertThat(t, recover() != nil, is.True()) }()
 	btpingo.NewReadiness(nil)
+}
+
+// Requests after Invalidate must not join a probe that started before it:
+// the probe's answer is outdated, e.g. a logon breaker opened and closed
+// again while it ran.
+func Test_Readiness_RequestAfterInvalidateDoesNotJoinTheOldProbe(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	f := &fakeProbe{block: release, arrived: make(chan struct{}, 4)}
+	r := btpingo.NewReadiness(f.probe)
+
+	first := make(chan int, 1)
+	go func() { first <- serve(r, http.MethodGet).Code }()
+	select {
+	case <-f.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no probe started")
+	}
+	r.Invalidate()
+
+	second := make(chan int, 1)
+	go func() { second <- serve(r, http.MethodGet).Code }()
+	select {
+	case <-f.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request after Invalidate joined the old probe")
+	}
+	free()
+	then.AssertThat(t, <-first, is.EqualTo(http.StatusOK))
+	then.AssertThat(t, <-second, is.EqualTo(http.StatusOK))
+	then.AssertThat(t, f.callCount(), is.EqualTo(2))
+}
+
+// A probe that ignores its context must not hold requests forever: the
+// request context of net/http ends only on disconnect.
+func Test_Readiness_WaitIsBoundedEvenIfTheProbeIgnoresItsContext(t *testing.T) {
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	f := &fakeProbe{block: never, ignoreCtx: true}
+	r := btpingo.NewReadiness(f.probe, btpingo.WithProbeTimeout(50*time.Millisecond))
+
+	got := make(chan int, 1)
+	go func() { got <- serve(r, http.MethodGet).Code }()
+	select {
+	case code := <-got:
+		then.AssertThat(t, code, is.EqualTo(http.StatusServiceUnavailable))
+	case <-time.After(5 * time.Second):
+		t.Fatal("a request waited past probe timeout plus slack")
+	}
+}
+
+// runtime.Goexit in the probe reaches no singleflight waiter; the request
+// must still return, and the failure must be cached.
+func Test_Readiness_GoexitInTheProbeIsCachedAsNotReady(t *testing.T) {
+	f := &fakeProbe{goexit: true}
+	r := btpingo.NewReadiness(f.probe, btpingo.WithProbeTimeout(50*time.Millisecond))
+
+	got := make(chan int, 1)
+	go func() { got <- serve(r, http.MethodGet).Code }()
+	select {
+	case code := <-got:
+		then.AssertThat(t, code, is.EqualTo(http.StatusServiceUnavailable))
+	case <-time.After(5 * time.Second):
+		t.Fatal("a request hung after the probe called runtime.Goexit")
+	}
+	ready, fresh := r.CachedResult()
+	then.AssertThat(t, fresh, is.True())
+	then.AssertThat(t, ready, is.False())
+	then.AssertThat(t, serve(r, http.MethodGet).Code, is.EqualTo(http.StatusServiceUnavailable))
+	then.AssertThat(t, f.callCount(), is.EqualTo(1))
 }

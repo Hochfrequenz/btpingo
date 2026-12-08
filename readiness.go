@@ -20,6 +20,13 @@ const DefaultReadinessTTL = 30 * time.Second
 // Service's on-premise timeout. Override with WithProbeTimeout.
 const DefaultReadinessProbeTimeout = 10 * time.Second
 
+// readinessFlightKey is the singleflight key of the one shared probe.
+const readinessFlightKey = "readiness"
+
+// readinessWaitSlack is how much longer than the probe timeout a request
+// waits for the shared probe before answering "not ready".
+const readinessWaitSlack = time.Second
+
 // The two response bodies of a Readiness. They are the whole contract:
 // an anonymous caller learns whether this instance can reach its
 // backend, and nothing else.
@@ -90,8 +97,8 @@ func WithGate(gate func() error) ReadinessOption {
 //     as "not ready" instead of crashing the process;
 //   - an optional gate (WithGate) answers "not ready" without probing.
 //
-// Probe failures are logged at ERROR with the error, at most once per
-// TTL. Keep the platform health check on a dependency-free endpoint
+// Probe failures are logged at ERROR with the error, once per probe;
+// since failures are cached, that is normally at most once per TTL. Keep the platform health check on a dependency-free endpoint
 // (e.g. /healthz): a health check that depends on SAP turns a Cloud
 // Connector outage into app restarts.
 //
@@ -176,32 +183,43 @@ func (r *Readiness) Ready(ctx context.Context) bool {
 	}
 
 	// DoChan and a select, not Do: a waiter whose request ends leaves at
-	// once instead of parking a goroutine until the probe finishes.
-	ch := r.group.DoChan("readiness", func() (any, error) {
+	// once instead of parking a goroutine until the probe finishes. The
+	// timer bounds the wait even when the request context never ends
+	// (net/http cancels it only on disconnect) and the probe ignores its
+	// own deadline or exits via runtime.Goexit, which singleflight
+	// reports to no waiter.
+	ch := r.group.DoChan(readinessFlightKey, func() (any, error) {
 		return r.runProbe(ctx), nil
 	})
+	timer := time.NewTimer(r.opts.probeTimeout + readinessWaitSlack)
+	defer timer.Stop()
 	select {
 	case res := <-ch:
 		ready, _ := res.Val.(bool)
 		return ready
 	case <-ctx.Done():
 		return false
+	case <-timer.C:
+		return false
 	}
 }
 
 // Invalidate drops the cached result, so the next request probes. A
-// probe already in flight does not refill the cache.
+// probe already in flight does not refill the cache, and later requests
+// do not join it; only the requests already waiting on it get its result.
 func (r *Readiness) Invalidate() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cached = false
 	r.gen++
+	r.group.Forget(readinessFlightKey)
 }
 
 // runProbe runs one probe inside the singleflight flight and caches its
 // result.
 func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
 	gen := r.generation()
+	returned := false
 	// With DoChan, singleflight re-panics on a fresh goroutine that no
 	// recover can reach, which ends the process. So a panic is recovered
 	// here, logged with its stack (the usual nil dereference is
@@ -213,6 +231,11 @@ func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
 				"recovered", rec, "stack", string(debug.Stack()))
 			r.store(false, gen)
 			ready = false
+		} else if !returned {
+			// runtime.Goexit: no waiter gets a result, so at least cache
+			// the failure.
+			slog.ErrorContext(ctx, "readiness probe exited without returning")
+			r.store(false, gen)
 		}
 	}()
 
@@ -227,6 +250,7 @@ func (r *Readiness) runProbe(ctx context.Context) (ready bool) {
 		slog.ErrorContext(probeCtx, "readiness probe failed", "err", err)
 	}
 	r.store(err == nil, gen)
+	returned = true
 	return err == nil
 }
 

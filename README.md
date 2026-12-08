@@ -131,7 +131,7 @@ ready := btpingo.NewReadiness(func(ctx context.Context) error {
         return fmt.Errorf("status %d", resp.StatusCode)
     }
     return nil
-}, btpingo.WithGate(breakerGate)) // optional
+}, btpingo.WithGate(breakerGate)) // optional; breakerGate is a func() error
 mux.Handle("/readyz", ready)                 // net/http
 r.GET("/readyz", gin.WrapH(ready))           // gin, outside the JWT group
 r.HEAD("/readyz", gin.WrapH(ready))
@@ -139,12 +139,12 @@ r.HEAD("/readyz", gin.WrapH(ready))
 
 `Readiness` answers "does the whole chain work?": Destination service, Connectivity proxy, Cloud Connector, the backend's service node and its technical user. The probe is yours (the cheapest real GET on your node); the handler owns everything else. Such an endpoint is unauthenticated and reachable from the internet, so it has these properties:
 
-1. **Coarse body.** `200 {"status":"ok","upstream":"ok"}` or `503 {"status":"degraded","upstream":"unreachable"}`, nothing else: no system id, host, latency or error text. The error is logged at ERROR, at most once per TTL.
+1. **Coarse body.** `200 {"status":"ok","upstream":"ok"}` or `503 {"status":"degraded","upstream":"unreachable"}`, nothing else: no system id, host, latency or error text. The error is logged at ERROR once per probe, so normally at most once per TTL.
 2. **Cached verdict, both outcomes** (`WithReadinessTTL`, default 30 s). Caching only success would call an unreachable backend once per anonymous request.
-3. **One probe at a time.** Concurrent requests share one in-flight probe; a waiter whose request ends returns at once while the probe continues and fills the cache.
+3. **One probe at a time.** Concurrent requests share one in-flight probe; a waiter whose request ends returns at once while the probe continues and fills the cache. No request waits longer than the probe timeout plus one second.
 4. **Detached, with its own deadline** (`WithProbeTimeout`, default 10 s). A caller that hangs up does not cache "not ready", and a hung backend does not hold goroutines for the API timeout.
 5. **Panics are recovered** in the probe, logged with the stack and cached as "not ready". Unrecovered, a panic inside a shared probe would end the process.
-6. **Gate** (`WithGate`). While the gate returns an error (e.g. a logon breaker is open), the answer is "not ready" without calling the backend, and a cached "ready" is dropped. `Invalidate` drops the cache by hand.
+6. **Gate** (`WithGate`). While the gate returns an error (e.g. a logon breaker is open), the answer is "not ready" without calling the backend, and the cached result is dropped; a probe already running then neither refills the cache nor is joined by later requests. `Invalidate` does the same by hand.
 
 GET and HEAD are answered, other methods get 405. `Ready(ctx)` gives the same verdict as a bool, e.g. for a gRPC health service.
 
