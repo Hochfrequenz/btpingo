@@ -85,6 +85,13 @@
 //     compression and a Content-Length guard; srv.Handler = CompressHandler(router)
 //   - [CompressHandlerSkipping] — the same, but path prefixes (a gRPC service) bypass it
 //
+// ## Readiness
+//
+//   - [Readiness], [NewReadiness], [*Readiness.ServeHTTP], [*Readiness.Ready],
+//     [*Readiness.Invalidate] — a cached, singleflighted /readyz handler for the on-prem chain
+//   - [ReadinessOption], [WithReadinessTTL], [WithProbeTimeout], [WithGate]
+//   - [DefaultReadinessTTL], [DefaultReadinessProbeTimeout]
+//
 // ## On-prem failure classification
 //
 //   - [OnPremFailureKind] — typed classifier; stable wire format
