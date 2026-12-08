@@ -28,9 +28,29 @@ import (
 // (e.g. struct-tag validation errors from go-playground/validator,
 // which are already safe to show) can set `userMsg` from err.Error()
 // themselves — that is an explicit decision, not a default.
+//
+// A gone client is not an error. When [btpingo.IsClientGone] reports true
+// for the request's context and err — the client disconnected and err is
+// the [context.Canceled] that followed — AbortError logs one INFO
+// `client disconnected` line with the request ID, sets status
+// [btpingo.StatusClientClosedRequest] (499) for the access log, writes no
+// body and aborts. The intended status and code are logged on that line
+// so the operator still sees what the answer would have been.
+// [context.DeadlineExceeded] and a Canceled that arrives while the client
+// is still connected are reported as before.
 func AbortError(c *gin.Context, status int, code btpingo.ErrorCode, userMsg string, err error) {
 	rid, _ := c.Get(RequestIDContextKey)
 	ridStr, _ := rid.(string)
+	if btpingo.IsClientGone(c.Request.Context(), err) {
+		slog.InfoContext(c.Request.Context(), "client disconnected",
+			"code", string(code),
+			"status", status,
+			"request_id", ridStr,
+			"err", err,
+		)
+		c.AbortWithStatus(btpingo.StatusClientClosedRequest)
+		return
+	}
 	if err != nil {
 		slog.ErrorContext(c.Request.Context(), "api error",
 			"code", string(code),
