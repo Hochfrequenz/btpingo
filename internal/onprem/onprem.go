@@ -65,14 +65,19 @@ type csrfState struct {
 // single call. Safe for concurrent use.
 type CSRF struct {
 	fetchPath string
+	errFetch  error
 	mu        sync.Mutex
 	states    map[string]*csrfState
 	group     singleflight.Group
 }
 
 // NewCSRF returns a CSRF engine that fetches tokens with GET fetchPath.
-func NewCSRF(fetchPath string) *CSRF {
-	return &CSRF{fetchPath: fetchPath, states: map[string]*csrfState{}}
+// errFetch is wrapped when the fetch is answered but yields no token (a
+// non-2xx status, or a 2xx without X-CSRF-Token); an error of the fetch
+// call itself is wrapped as it is, so a timeout stays a timeout.
+// errFetch must not be nil.
+func NewCSRF(fetchPath string, errFetch error) *CSRF {
+	return &CSRF{fetchPath: fetchPath, errFetch: errFetch, states: map[string]*csrfState{}}
 }
 
 // Do performs a mutating call through call:
@@ -205,15 +210,30 @@ func (c *CSRF) fetch(ctx context.Context, call CallFunc, destName string) (*csrf
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("csrf fetch %s returned status %d: %s",
-			c.fetchPath, resp.StatusCode, strings.TrimSpace(string(bodySnippet)))
+		return nil, &FetchError{Status: resp.StatusCode, sentinel: c.errFetch,
+			msg: fmt.Sprintf("%s returned status %d: %s", c.fetchPath, resp.StatusCode, strings.TrimSpace(string(bodySnippet)))}
 	}
 	token := resp.Header.Get("X-CSRF-Token")
 	if token == "" {
-		return nil, fmt.Errorf("csrf fetch %s returned empty X-CSRF-Token header", c.fetchPath)
+		return nil, &FetchError{Status: resp.StatusCode, sentinel: c.errFetch,
+			msg: c.fetchPath + " returned empty X-CSRF-Token header"}
 	}
 	return &csrfState{token: token, cookies: resp.Cookies()}, nil
 }
+
+// FetchError is a CSRF token fetch that was answered without a token. It
+// wraps the sentinel handed to NewCSRF and keeps the fetch's status, so
+// the caller can tell a gateway's 502/503 from a fetch the node itself
+// refused.
+type FetchError struct {
+	Status   int // the fetch's HTTP status
+	sentinel error
+	msg      string
+}
+
+func (e *FetchError) Error() string { return e.sentinel.Error() + ": " + e.msg }
+
+func (e *FetchError) Unwrap() error { return e.sentinel }
 
 func (c *CSRF) invalidate(destName string) {
 	c.mu.Lock()
