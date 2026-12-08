@@ -53,7 +53,9 @@
 //     application/problem+json while the server sends the envelope.
 //   - Never call it after the server starts serving. It runs at most once
 //     per process (sync.Once), so a later call cannot race, but its
-//     options are then ignored: the first call's options win.
+//     options are then ignored: the first call's options win. Install
+//     returns false for such a call and logs it at INFO if it passed
+//     options.
 //   - Do not assign huma.NewError or huma.NewErrorWithContext anywhere
 //     else in the same process.
 //
@@ -98,15 +100,20 @@
 // # Resolvers
 //
 // A huma Resolver may return [Error] (with ctx.Context()); the response
-// then carries the resolver's status, code and message.
+// then carries the resolver's status, code and message. A resolver's plain
+// error (errors.New("start must be before end")) is not shown to the client
+// and is logged at ERROR, unlike with huma's default: return a
+// *huma.ErrorDetail for text the client should read.
 //
 // # OpenAPI schema names
 //
 // The error types appear in the OpenAPI document as the schemas
 // "ErrorResponse" and "ErrorDetail" (huma's default namer uses the Go type
 // name). An API that registers a different type of the same name panics at
-// huma.Register with "duplicate name"; rename that type, or give the API's
-// registry a custom namer.
+// huma.Register with "duplicate name". That includes huma's own
+// huma.ErrorDetail and huma.ErrorModel in an operation's body. Rename your
+// type, or, for huma's types, give the API's registry a custom namer
+// (huma.NewMapRegistry with a namer that qualifies by package).
 //
 // # Status codes
 //

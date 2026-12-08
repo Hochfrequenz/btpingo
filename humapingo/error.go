@@ -190,11 +190,14 @@ var installOnce sync.Once
 // and leaves it empty.
 //
 // Errors handed to huma's constructors that carry no huma.ErrorDetail (a
-// handler's plain error behind huma's 500, the err of
-// huma.Error500InternalServerError("x", err)) never reach the client. They
-// are logged once at ERROR as "api error" with status, code and
-// request_id, as [github.com/hochfrequenz/btpingo/ginpingo.AbortError]
-// does, so a request_id from a 500 can be found in the log.
+// handler's plain error behind huma's 500, a resolver's plain error, the
+// err of huma.Error500InternalServerError("x", err)) never reach the
+// client. They are logged once at ERROR as "api error" with status, code
+// and request_id, as [github.com/hochfrequenz/btpingo/ginpingo.AbortError]
+// does, so a request_id from a 500 leads to its cause. The huma.ErrorNNN
+// helpers go through huma.NewError, which has no context: their line, like
+// their body, has an empty request_id, and it is written when the error
+// is built, not when it is sent.
 //
 // An [ErrorResponse] among those errors keeps its code and message: a
 // huma Resolver that returns [Error] answers with the resolver's status,
@@ -207,6 +210,11 @@ var installOnce sync.Once
 // documentation for why.
 func Install(opts ...InstallOption) bool {
 	installed := false
+	defer func() {
+		if !installed && len(opts) > 0 {
+			slog.Info("humapingo.Install called again; its options are ignored")
+		}
+	}()
 	installOnce.Do(func() {
 		installed = true
 		cfg := &installConfig{codes: map[int]btpingo.ErrorCode{}}
@@ -232,7 +240,7 @@ func Install(opts ...InstallOption) bool {
 // raises, plus the operator log line for every error it keeps from the
 // client.
 func (c *installConfig) build(ctx context.Context, status int, msg string, errs []error, rid string) *ErrorResponse {
-	message, domainCode, dropped := fold(msg, errs)
+	message, domainCode, dropped := fold(status, msg, errs)
 	code := domainCode
 	if code == "" {
 		code = c.codeFor(status)
@@ -254,7 +262,7 @@ const maxValueChars = 200
 
 // envelopeMessage is the client-facing message of fold.
 func envelopeMessage(msg string, errs []error) string {
-	m, _, _ := fold(msg, errs)
+	m, _, _ := fold(0, msg, errs)
 	return m
 }
 
@@ -263,11 +271,15 @@ func envelopeMessage(msg string, errs []error) string {
 //   - huma.ErrorDetail values contribute their structured fields
 //     (location, message, the value the caller sent).
 //   - An [ErrorResponse] (a resolver's domain error) contributes its
-//     message, and the first one's code is returned as domainCode; huma's
-//     generic msg ("validation failed") is then left out.
+//     message, and its code is returned as domainCode; huma's generic msg
+//     ("validation failed") is then left out. huma answers with the status
+//     of the LAST StatusError among a resolver's errors, so with several
+//     the code is taken from the last one whose status is the response's
+//     status, or else from the last one, so code and status agree.
 //   - Every other error is returned in dropped and never reaches the
 //     message: its text is not sent to the client.
-func fold(msg string, errs []error) (message string, domainCode btpingo.ErrorCode, dropped []error) {
+func fold(status int, msg string, errs []error) (message string, domainCode btpingo.ErrorCode, dropped []error) {
+	matched := false
 	parts := make([]string, 0, len(errs))
 	for _, err := range errs {
 		if err == nil {
@@ -275,7 +287,9 @@ func fold(msg string, errs []error) (message string, domainCode btpingo.ErrorCod
 		}
 		var resp *ErrorResponse
 		if errors.As(err, &resp) {
-			if domainCode == "" {
+			if resp.GetStatus() == status {
+				domainCode, matched = resp.ErrorEnvelope.Error.Code, true
+			} else if !matched {
 				domainCode = resp.ErrorEnvelope.Error.Code
 			}
 			if m := resp.ErrorEnvelope.Error.Message; m != "" {

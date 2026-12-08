@@ -41,7 +41,7 @@ func Example() {
 	huma.Register(api, huma.Operation{
 		OperationID: "get-invoice", Method: http.MethodGet, Path: "/invoices/{id}",
 	}, func(ctx context.Context, in *invoiceInput) (*invoiceOutput, error) {
-		if in.ID == "locked" {
+		if in.ID == "INV-0000" {
 			// Not huma.Error409Conflict: that has no context and leaves
 			// request_id empty.
 			return nil, humapingo.Error(ctx, http.StatusConflict, CodeInvoiceLocked, "invoice is locked")

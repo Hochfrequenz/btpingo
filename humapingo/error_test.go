@@ -24,6 +24,8 @@ import (
 )
 
 const (
+	idLocked = "locked"
+
 	codeInvoiceLocked   btpingo.ErrorCode = "invoice_locked"
 	codeTooManyRequests btpingo.ErrorCode = "too_many_requests"
 )
@@ -57,7 +59,7 @@ func newServer(t *testing.T, cfg huma.Config) (*gin.Engine, huma.API) {
 		OperationID: "get-item", Method: http.MethodGet, Path: "/items/{id}",
 	}, func(ctx context.Context, in *itemInput) (*itemOutput, error) {
 		switch in.ID {
-		case "locked":
+		case idLocked:
 			return nil, humapingo.Error(ctx, http.StatusConflict, codeInvoiceLocked, "invoice is locked")
 		case "plain":
 			return nil, errors.New("sensitive: sap-host unreachable")
@@ -324,8 +326,14 @@ type lockedInput struct {
 
 // Resolve rejects one id with a domain error, as a huma Resolver may.
 func (in *lockedInput) Resolve(ctx huma.Context) []error {
-	if in.ID == "locked" {
+	switch in.ID {
+	case idLocked:
 		return []error{humapingo.Error(ctx.Context(), http.StatusConflict, codeInvoiceLocked, "invoice is locked")}
+	case "locked-and-throttled":
+		return []error{
+			humapingo.Error(ctx.Context(), http.StatusConflict, codeInvoiceLocked, "invoice is locked"),
+			humapingo.Error(ctx.Context(), http.StatusTooManyRequests, codeTooManyRequests, "slow down"),
+		}
 	}
 	return nil
 }
@@ -333,7 +341,8 @@ func (in *lockedInput) Resolve(ctx huma.Context) []error {
 // Test_ResolverDomainError_KeepsCodeAndMessage: huma passes a resolver's
 // errors to NewErrorWithContext as "validation failed" errs; the domain
 // error's status, code and message survive.
-func Test_ResolverDomainError_KeepsCodeAndMessage(t *testing.T) {
+func newResolverServer(t *testing.T) *gin.Engine {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(ginpingo.RequestID())
@@ -343,14 +352,46 @@ func Test_ResolverDomainError_KeepsCodeAndMessage(t *testing.T) {
 	}, func(ctx context.Context, in *lockedInput) (*itemOutput, error) {
 		return &itemOutput{}, nil
 	})
+	return r
+}
 
-	w := do(t, r, "/invoices/locked", "rid-res")
+func Test_ResolverDomainError_KeepsCodeAndMessage(t *testing.T) {
+	r := newResolverServer(t)
+
+	w := do(t, r, "/invoices/"+idLocked, "rid-res")
 
 	then.AssertThat(t, w.Code, is.EqualTo(http.StatusConflict))
 	env := decode(t, w)
 	then.AssertThat(t, env.Error.Code, is.EqualTo(codeInvoiceLocked))
 	then.AssertThat(t, env.Error.Message, is.EqualTo("invoice is locked"))
 	then.AssertThat(t, env.Error.RequestID, is.EqualTo("rid-res"))
+}
+
+// Test_ResolverDomainErrors_CodeMatchesStatus: huma answers with the
+// status of the last StatusError; the code must be the one of that error.
+func Test_ResolverDomainErrors_CodeMatchesStatus(t *testing.T) {
+	r := newResolverServer(t)
+
+	w := do(t, r, "/invoices/locked-and-throttled", "")
+
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusTooManyRequests))
+	env := decode(t, w)
+	then.AssertThat(t, env.Error.Code, is.EqualTo(codeTooManyRequests))
+	then.AssertThat(t, env.Error.Message, is.EqualTo("invoice is locked; slow down"))
+}
+
+// Test_HumaHelper_LogLineHasNoRequestID pins the documented limitation of
+// huma's context-free helpers in the log as well.
+func Test_HumaHelper_LogLineHasNoRequestID(t *testing.T) {
+	logs := captureSlog(t)
+	r, _ := newServer(t, plainConfig())
+
+	_ = do(t, r, "/items/huma-helper", "rid-h")
+
+	var line map[string]any
+	then.AssertThat(t, json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &line), is.Nil())
+	then.AssertThat(t, line["msg"], is.EqualTo[any]("api error"))
+	then.AssertThat(t, line["request_id"], is.EqualTo[any](""))
 }
 
 func Test_ErrorResponse_ZeroStatusIs500(t *testing.T) {

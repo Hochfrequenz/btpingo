@@ -60,7 +60,7 @@ func Test_renderValue_UnmarshalableFallsBack(t *testing.T) {
 
 func Test_fold_DomainErrorAndDropped(t *testing.T) {
 	plain := errors.New("sensitive: host=internal")
-	msg, code, dropped := fold("validation failed", []error{
+	msg, code, dropped := fold(409, "validation failed", []error{
 		NewError(409, "invoice_locked", "invoice is locked", ""),
 		&huma.ErrorDetail{Location: "path.id", Message: "too long"},
 		plain,
@@ -69,4 +69,16 @@ func Test_fold_DomainErrorAndDropped(t *testing.T) {
 	then.AssertThat(t, string(code), is.EqualTo("invoice_locked"))
 	then.AssertThat(t, len(dropped), is.EqualTo(1))
 	then.AssertThat(t, dropped[0] == plain, is.True())
+}
+
+func Test_fold_CodeFollowsResponseStatus(t *testing.T) {
+	errs := []error{
+		NewError(429, "too_many_requests", "slow down", ""),
+		NewError(409, "invoice_locked", "invoice is locked", ""),
+	}
+	_, code, _ := fold(429, "validation failed", errs)
+	then.AssertThat(t, string(code), is.EqualTo("too_many_requests"))
+	// No error with the response's status: the last one's code.
+	_, code, _ = fold(500, "validation failed", errs)
+	then.AssertThat(t, string(code), is.EqualTo("invoice_locked"))
 }

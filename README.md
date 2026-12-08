@@ -103,7 +103,7 @@ huma.Register(api, op, func(ctx context.Context, in *Input) (*Output, error) {
 - No error text reaches the client: only the structured fields of `huma.ErrorDetail` (location, message, the value the caller sent) are folded into `message`, e.g. `validation failed: query.limit: expected number >= 1 (got 0)`.
 - `huma.DefaultConfig` adds a `$schema` key to every body, errors included; `cfg.CreateHooks = nil` removes it.
 - The published OpenAPI document describes the error as the envelope under `application/json`, as the schemas `ErrorResponse` and `ErrorDetail`; an API with its own types of those names must rename them.
-- Errors kept from the client are logged once at ERROR (`api error`, with `request_id`), like `AbortError`. A resolver may return `humapingo.Error`; its code and message are kept.
+- Errors kept from the client are logged once at ERROR (`api error`, with `request_id`), like `AbortError`; for huma's context-free helpers the `request_id` is empty there too. A resolver may return `humapingo.Error`; its code and message are kept. A resolver's plain error is no longer shown to the client: return `*huma.ErrorDetail` for client-facing text.
 - `humapingo` lives in the root module, so huma (v2.39.1 or newer) is in the module graph of every btpingo consumer; only services that import `humapingo` compile it.
 
 Domain error codes: declare `const CodeInvoiceLocked btpingo.ErrorCode = "invoice_locked"` in your own package; lowercase snake_case, stable once released, never a built-in name. See the `btpingo` package documentation, "Domain error codes".
