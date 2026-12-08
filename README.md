@@ -84,7 +84,7 @@ Choose the interface by the call's effect, not by its HTTP verb. A POST that onl
 
 Point `WithCSRFFetchPath` at the cheapest GET on the same ICF node as the mutating endpoints, and make sure the fetch reaches the right client. A `sap-client` written into the fetch path applies to every destination of the `Service`.
 
-The full API surface is listed in the package documentation: [`btpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo), [`btpingo/ginpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/ginpingo), [`btpingo/grpcpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/grpcpingo).
+The full API surface is listed in the package documentation: [`btpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo), [`btpingo/ginpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/ginpingo), [`btpingo/grpcpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/grpcpingo), [`btpingo/humapingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/humapingo).
 
 ## ginpingo
 
@@ -103,6 +103,31 @@ if !ginpingo.BindStrictJSON(c, &input,
 ```
 
 The default limit is `DefaultMaxBodyBytes` (1 MiB); `WithMaxBytes` sets a per-call limit without overriding a smaller `MaxBodySize` middleware limit. Overflow yields 413 `CodeRequestTooLarge`. Empty, malformed, type-mismatched, or trailing JSON yields 400 `CodeInvalidRequest`; `WithDisallowUnknownFields` also rejects unknown struct fields. Client messages are stable and generic; underlying errors are logged server-side via `AbortError`. Binding-tag validation is not performed.
+
+## humapingo (huma)
+
+`humapingo` makes a [huma](https://github.com/danielgtaylor/huma) API answer every error as the same envelope `ginpingo.AbortError` writes, as `application/json` with `request_id`, huma's own 422/400 validation errors included. Without it huma answers its own errors as `application/problem+json` without a request ID.
+
+```go
+humapingo.Install() // once, in main, before the first huma.Register
+
+r := gin.New()
+r.Use(ginpingo.RequestID())
+api := humagin.New(r, huma.DefaultConfig("My API", "1.0.0"))
+huma.Register(api, op, func(ctx context.Context, in *Input) (*Output, error) {
+	return nil, humapingo.Error(ctx, http.StatusConflict, CodeInvoiceLocked, "invoice is locked")
+})
+```
+
+- `Install` assigns huma's package-level `huma.NewError` and `huma.NewErrorWithContext`. That is process-global: call it once from `main` before any `huma.Register` (huma reads `NewError` at registration to publish the error schema) and never after the server starts. It runs at most once; options of later calls are ignored. `WithStatusCode(status, code)` maps a status huma raises itself to a code of your own.
+- Return `humapingo.Error(ctx, status, code, msg)` from handlers. huma's own helpers (`huma.Error404NotFound`, …) have no context, so their envelope has an empty `request_id`.
+- No error text reaches the client: only the structured fields of `huma.ErrorDetail` (location, message, the value the caller sent) are folded into `message`, e.g. `validation failed: query.limit: expected number >= 1 (got 0)`.
+- `huma.DefaultConfig` adds a `$schema` key to every body, errors included; `cfg.CreateHooks = nil` removes it.
+- The published OpenAPI document describes the error as the envelope under `application/json`, as the schemas `ErrorResponse` and `ErrorDetail`; an API with its own types of those names must rename them.
+- Errors kept from the client are logged once at ERROR (`api error`, with `request_id`), like `AbortError`; for huma's context-free helpers the `request_id` is empty there too. A resolver may return `humapingo.Error`; its code and message are kept. A resolver's plain error is no longer shown to the client: return `*huma.ErrorDetail` for client-facing text.
+- `humapingo` lives in the root module, so huma (v2.39.1 or newer) is in the module graph of every btpingo consumer; only services that import `humapingo` compile it.
+
+Domain error codes: declare `const CodeInvoiceLocked btpingo.ErrorCode = "invoice_locked"` in your own package; lowercase snake_case, stable once released, never a built-in name. See the `btpingo` package documentation, "Domain error codes".
 
 ## grpcpingo (gRPC / Connect)
 
