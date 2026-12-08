@@ -61,6 +61,10 @@ On a 401, `CallOnPremise` drops the cached connectivity token and destination. A
 
 `btpingo.Origin401(resp)` tells where a 401 came from, from the headers alone: `Origin401OnPrem` if the response has a `WWW-Authenticate` challenge (the ICF node rejected the credentials), `Origin401Proxy` if it has none (most likely the connectivity proxy rejected btpingo's bearer token, which self-heals), `Origin401None` for any other status. This is a heuristic: it relies on RFC 9110 requiring a challenge on an origin server's 401, and an on-prem system that omits it is reported as `Origin401Proxy`. The proxy's actual answer has not been verified against a live system and must be checked before relying on it; 407 and 403 are not classified. Call `Origin401` on the response before reading or dropping it. Act on a rejected logon (e.g. open a circuit breaker) only on `Origin401OnPrem`.
 
+### Gone clients
+
+A client that disconnects cancels the request context, and the on-prem call returns an error wrapping `context.Canceled`. `btpingo.IsClientGone(ctx, err)` reports this: `err` wraps `context.Canceled` and the request's own `ctx` is cancelled. A `Canceled` while the request is still alive (an upstream, or a shared call whose leader's client left) is not "gone", and `context.DeadlineExceeded` never is. `ginpingo.AbortError` applies it: for a gone client it logs one INFO `client disconnected` line instead of an ERROR, records status 499 (`btpingo.StatusClientClosedRequest`) for the access log and writes no body. huma handlers call `IsClientGone` themselves.
+
 Handlers should depend on the `OnPremCaller` (reads) or `OnPremMutator` (writes with CSRF) interface, not on `*Service`. Then a test can pass a one-method fake.
 
 The full API surface is listed in the package documentation: [`btpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo), [`btpingo/ginpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/ginpingo), [`btpingo/grpcpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/grpcpingo).

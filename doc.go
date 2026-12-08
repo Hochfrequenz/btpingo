@@ -91,6 +91,8 @@
 //     where a 401 response came from (response path, heuristic)
 //   - [WithRetry401] — switch off the single replay after a 401
 //   - [OnPremNon2xxDetail] — stable detail string for the non-2xx-from-SAP path
+//   - [IsClientGone], [StatusClientClosedRequest] — a Canceled error from a
+//     client that disconnected, which is not an error to log or a 5xx to count
 //
 // # Conservative retries
 //

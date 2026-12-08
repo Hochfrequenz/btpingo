@@ -1,8 +1,11 @@
 package ginpingo_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -76,4 +79,114 @@ func Test_AbortError_IncludesRequestIDWhenSet(t *testing.T) {
 	var env btpingo.ErrorEnvelope
 	then.AssertThat(t, json.Unmarshal(w.Body.Bytes(), &env), is.Nil())
 	then.AssertThat(t, env.Error.RequestID, is.EqualTo("rid-42"))
+}
+
+// captureSlog routes the default slog logger into a buffer for one test.
+// Tests using it must not run in parallel.
+func captureSlog(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// logLines decodes the JSON log lines of captureSlog.
+func logLines(t *testing.T, buf *strings.Builder) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		then.AssertThat(t, json.Unmarshal([]byte(line), &m), is.Nil())
+		out = append(out, m)
+	}
+	return out
+}
+
+// serveAbort runs AbortError with err under a request whose context is ctx.
+func serveAbort(t *testing.T, ctx context.Context, err error) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set(ginpingo.RequestIDContextKey, "rid-gone"); c.Next() })
+	r.GET("/boom", func(c *gin.Context) {
+		ginpingo.AbortError(c, http.StatusBadGateway, btpingo.CodeUpstreamUnreachable,
+			"on-premise call failed", err)
+	})
+	r.GET("/after", func(c *gin.Context) {})
+	req := httptest.NewRequest(http.MethodGet, "/boom", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func Test_AbortError_GoneClient_InfoNoBody499(t *testing.T) {
+	logs := captureSlog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	w := serveAbort(t, ctx, fmt.Errorf("on-premise call: %w", context.Canceled))
+
+	then.AssertThat(t, w.Code, is.EqualTo(btpingo.StatusClientClosedRequest))
+	then.AssertThat(t, w.Body.Len(), is.EqualTo(0))
+	lines := logLines(t, logs)
+	then.AssertThat(t, len(lines), is.EqualTo(1))
+	then.AssertThat(t, lines[0]["level"], is.EqualTo[any]("INFO"))
+	then.AssertThat(t, lines[0]["msg"], is.EqualTo[any]("client disconnected"))
+	then.AssertThat(t, lines[0]["request_id"], is.EqualTo[any]("rid-gone"))
+	then.AssertThat(t, lines[0]["status"], is.EqualTo[any](float64(http.StatusBadGateway)))
+}
+
+func Test_AbortError_CanceledWithLiveClient_StillAnError(t *testing.T) {
+	logs := captureSlog(t)
+
+	w := serveAbort(t, context.Background(), fmt.Errorf("on-premise call: %w", context.Canceled))
+
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusBadGateway))
+	var env btpingo.ErrorEnvelope
+	then.AssertThat(t, json.Unmarshal(w.Body.Bytes(), &env), is.Nil())
+	then.AssertThat(t, env.Error.Code, is.EqualTo(btpingo.CodeUpstreamUnreachable))
+	then.AssertThat(t, env.Error.RequestID, is.EqualTo("rid-gone"))
+	lines := logLines(t, logs)
+	then.AssertThat(t, len(lines), is.EqualTo(1))
+	then.AssertThat(t, lines[0]["level"], is.EqualTo[any]("ERROR"))
+	then.AssertThat(t, lines[0]["msg"], is.EqualTo[any]("api error"))
+}
+
+func Test_AbortError_DeadlineExceededWithCancelledClient_StillAnError(t *testing.T) {
+	logs := captureSlog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	w := serveAbort(t, ctx, fmt.Errorf("on-premise call: %w", context.DeadlineExceeded))
+
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusBadGateway))
+	then.AssertThat(t, w.Body.Len() > 0, is.True())
+	lines := logLines(t, logs)
+	then.AssertThat(t, len(lines), is.EqualTo(1))
+	then.AssertThat(t, lines[0]["level"], is.EqualTo[any]("ERROR"))
+}
+
+// Test_AbortError_GoneClient_AbortsChain: the 499 path still aborts, so a
+// handler after AbortError in the same chain does not run.
+func Test_AbortError_GoneClient_AbortsChain(t *testing.T) {
+	_ = captureSlog(t)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	ran := false
+	r.GET("/boom", func(c *gin.Context) {
+		ginpingo.AbortError(c, http.StatusBadGateway, btpingo.CodeUpstreamUnreachable,
+			"on-premise call failed", context.Canceled)
+	}, func(c *gin.Context) { ran = true })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/boom", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	then.AssertThat(t, ran, is.False())
+	then.AssertThat(t, w.Code, is.EqualTo(btpingo.StatusClientClosedRequest))
 }
