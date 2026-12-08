@@ -118,6 +118,38 @@ srv := &http.Server{Handler: btpingo.CompressHandler(router)}
 
 `CompressHandler` wraps any `http.Handler` with response compression. A response is compressed with zstd or gzip only when the request's `Accept-Encoding` accepts one of them by q-value (zstd preferred on a tie); a request with no `Accept-Encoding`, one that excludes both, or a body under the minimum size is sent uncompressed. If a handler writes fewer or more bytes than its declared `Content-Length` (e.g. a proxied on-prem response cut off mid-copy), it aborts the connection instead of sending a cleanly compressed short or long body.
 
+## Readiness (`/readyz`)
+
+```go
+ready := btpingo.NewReadiness(func(ctx context.Context) error {
+    resp, err := svc.CallOnPremise(ctx, "MY_DESTINATION", http.MethodGet, "/sap/bc/my/node/ping", nil, nil)
+    if err != nil {
+        return err
+    }
+    defer resp.Body.Close()
+    if resp.StatusCode/100 != 2 {
+        return fmt.Errorf("status %d", resp.StatusCode)
+    }
+    return nil
+}, btpingo.WithGate(breakerGate)) // optional
+mux.Handle("/readyz", ready)                 // net/http
+r.GET("/readyz", gin.WrapH(ready))           // gin, outside the JWT group
+r.HEAD("/readyz", gin.WrapH(ready))
+```
+
+`Readiness` answers "does the whole chain work?": Destination service, Connectivity proxy, Cloud Connector, the backend's service node and its technical user. The probe is yours (the cheapest real GET on your node); the handler owns everything else. Such an endpoint is unauthenticated and reachable from the internet, so it has these properties:
+
+1. **Coarse body.** `200 {"status":"ok","upstream":"ok"}` or `503 {"status":"degraded","upstream":"unreachable"}`, nothing else: no system id, host, latency or error text. The error is logged at ERROR, at most once per TTL.
+2. **Cached verdict, both outcomes** (`WithReadinessTTL`, default 30 s). Caching only success would call an unreachable backend once per anonymous request.
+3. **One probe at a time.** Concurrent requests share one in-flight probe; a waiter whose request ends returns at once while the probe continues and fills the cache.
+4. **Detached, with its own deadline** (`WithProbeTimeout`, default 10 s). A caller that hangs up does not cache "not ready", and a hung backend does not hold goroutines for the API timeout.
+5. **Panics are recovered** in the probe, logged with the stack and cached as "not ready". Unrecovered, a panic inside a shared probe would end the process.
+6. **Gate** (`WithGate`). While the gate returns an error (e.g. a logon breaker is open), the answer is "not ready" without calling the backend, and a cached "ready" is dropped. `Invalidate` drops the cache by hand.
+
+GET and HEAD are answered, other methods get 405. `Ready(ctx)` gives the same verdict as a bool, e.g. for a gRPC health service.
+
+Keep the platform health check (CF `health-check-type`) on a dependency-free `/healthz`: a health check that depends on SAP turns a Cloud Connector outage into app restarts. With a single instance, think twice before using `/readyz` as a CF readiness check: it removes the route during every backend outage.
+
 ## btpingotest (tests and local mocks)
 
 `btpingotest` is for tests and local mock setups. Never import it from production code; CI fails if a library package does.
