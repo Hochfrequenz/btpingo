@@ -22,9 +22,10 @@
 //
 //   - [Service], [NewService]
 //   - [*Service.CallOnPremise], [*Service.CallOnPremiseMutating]
-//   - [OnPremCaller]                — interface handlers should depend on for reads
+//   - [OnPremCaller]                — interface handlers should depend on for reads, whatever the HTTP verb
 //   - [OnPremMutator]               — interface handlers should depend on for writes (CSRF)
 //   - [*Service.Authenticators]     — registry accessor for startup wiring of SSO / PP / …
+//   - [*Service.OnPremResponseSizeLimit] — the effective response-size cap
 //   - [NewOnPremiseTransport], [ConnTokenProvider]
 //   - [ServiceOption], [WithUserAgent], [WithMgmtTimeout], [WithOnPremiseTimeout],
 //     [WithCSRFFetchPath], [WithDestinationCacheTTL], [WithOnPremResponseSizeLimit]
@@ -47,6 +48,9 @@
 //   - [CodeInvalidRequest], [CodeUnauthorized], [CodeForbidden],
 //     [CodeNotFound], [CodeMethodNotAllowed], [CodeRequestTooLarge],
 //     [CodeUpstreamUnreachable], [CodeInternal]
+//   - writers: github.com/hochfrequenz/btpingo/ginpingo.AbortError for gin,
+//     github.com/hochfrequenz/btpingo/humapingo for huma (its own
+//     validation errors included)
 //
 // ## Environment / VCAP bindings
 //
@@ -92,12 +96,18 @@
 //
 //   - [OnPremFailureKind] — typed classifier; stable wire format
 //   - [OnPremFailureDestinationNotFound], [OnPremFailureResponseTooLarge],
-//     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport]
-//   - [ClassifyOnPremError] — (kind, detail) for huma 502 envelopes (err path)
+//     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport],
+//     [OnPremFailureSAPClientConflict]
+//   - [ClassifyOnPremError] — (kind, detail) for error envelopes (err path)
+//   - [RecommendedStatus], [StatusClientClosedRequest] — recommended HTTP status per kind
 //   - [Origin401], [Origin401Kind] ([Origin401None], [Origin401OnPrem], [Origin401Proxy]) —
 //     where a 401 response came from (response path, heuristic)
 //   - [WithRetry401] — switch off the single replay after a 401
+//   - [WithSAPClient], [ErrSAPClientConflict] — send sap-client on every
+//     on-prem request to a destination, CSRF fetch included
 //   - [OnPremNon2xxDetail] — stable detail string for the non-2xx-from-SAP path
+//   - [IsClientGone], [StatusClientClosedRequest] — a Canceled error from a
+//     client that disconnected, which is not an error to log or a 5xx to count
 //
 // # Conservative retries
 //
@@ -122,6 +132,42 @@
 // retried. Callers with application-specific failure signals must handle
 // those before opting into a retry; they must not present them as plain
 // transport errors.
+//
+// When the decision depends on the response body, use [RetryDo] (and
+// [RetryMutatingDo] for writes, with the same Idempotent opt-in): the
+// callback makes the call, reads and closes the body itself, captures what
+// it needs, and returns (retry bool, err error). Backoff, jitter, Clock and
+// context handling are those of Retry, and the final error is returned
+// unchanged. Never ask for a retry after a timeout or an HTTP 504, whatever
+// the body says.
+//
+// # Domain error codes
+//
+// The built-in [ErrorCode] values cover what this module's own middleware
+// produces. A service declares the codes of its own domain as constants of
+// type [ErrorCode] in its own package and passes them to the writer like
+// any built-in code:
+//
+//	const CodeInvoiceLocked btpingo.ErrorCode = "invoice_locked"
+//
+//	ginpingo.AbortError(c, http.StatusConflict, CodeInvoiceLocked, "invoice is locked", nil)
+//	return nil, humapingo.Error(ctx, http.StatusConflict, CodeInvoiceLocked, "invoice is locked")
+//
+// Rules, because clients switch on code:
+//
+//   - lowercase snake_case, like the built-in codes;
+//   - stable once released: renaming or removing a code is a breaking
+//     change of the service's API;
+//   - never reuse a built-in name for a different meaning. A domain code
+//     says what the client should do differently from the built-in code of
+//     the same status (for example 409 invoice_locked "wait and retry"
+//     against 409 invoice_archived "give up on this invoice").
+//
+// There is no global registry of codes, on purpose: a package-level
+// registry would need init-order and concurrency rules for no gain. Keep
+// the service's codes together in one list, and have the service's tests
+// assert that every code a handler emits is in it (ExampleErrorCode
+// shows the list and the check).
 //
 // # Test doubles (btpingotest)
 //

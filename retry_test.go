@@ -190,16 +190,35 @@ func TestRetryRebuildsBodyAndPreservesFinalResponse(t *testing.T) {
 	}
 }
 
+// Phase names shared by the cancellation tests.
+const (
+	phaseBeforeCall = "before call"
+	phaseDuringCall = "during call"
+	phaseDuringWait = "during wait"
+	phaseReadyClock = "ready clock"
+	phaseFinalCall  = "during final call"
+)
+
+// cancelWaits is the number of backoff waits a cancellation phase may start:
+// only a phase that reaches the wait starts one; a context canceled before
+// or during a call must be noticed before the timer is armed.
+func cancelWaits(phase string) int {
+	if phase == phaseDuringWait || phase == phaseReadyClock {
+		return 1
+	}
+	return 0
+}
+
 func TestRetryCancellation(t *testing.T) {
 	const duringSuccess = "during successful call"
-	for _, phase := range []string{"before call", "during call", duringSuccess, "during wait", "ready clock"} {
+	for _, phase := range []string{phaseBeforeCall, phaseDuringCall, duringSuccess, phaseDuringWait, phaseReadyClock} {
 		t.Run(phase, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			clock := &retryClock{}
 			body := &retryBody{}
 			calls := 0
-			if phase == "before call" {
+			if phase == phaseBeforeCall {
 				cancel()
 			}
 			clock.wait = func() <-chan time.Time {
@@ -208,7 +227,7 @@ func TestRetryCancellation(t *testing.T) {
 				}
 				cancel()
 				ch := make(chan time.Time, 1)
-				if phase == "ready clock" {
+				if phase == phaseReadyClock {
 					ch <- time.Time{}
 				}
 				return ch
@@ -219,13 +238,13 @@ func TestRetryCancellation(t *testing.T) {
 				if phase == duringSuccess {
 					status = http.StatusOK
 				}
-				if phase == "during call" || phase == duringSuccess {
+				if phase == phaseDuringCall || phase == duringSuccess {
 					cancel()
 				}
 				return &http.Response{StatusCode: status, Body: body}, nil
 			})
 			wantCalls := 1
-			if phase == "before call" {
+			if phase == phaseBeforeCall {
 				wantCalls = 0
 			}
 			if phase == duringSuccess {
@@ -237,6 +256,9 @@ func TestRetryCancellation(t *testing.T) {
 			}
 			if resp != nil || err != context.Canceled || calls != wantCalls || body.closes != wantCalls {
 				t.Fatalf("result = %v, %v; calls = %d, closes = %d", resp, err, calls, body.closes)
+			}
+			if wantWaits := cancelWaits(phase); len(clock.delays) != wantWaits {
+				t.Fatalf("waits = %d, want %d", len(clock.delays), wantWaits)
 			}
 		})
 	}
@@ -286,5 +308,189 @@ func TestRetryMutating(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// bodyPolicy is the kind of body-dependent decision RetryDo exists for: a
+// 502/503 carrying an application error code is final, one without (a
+// gateway) is retried; a 504 or an unreadable 504 body is never retried.
+// It reads and closes the body and hands the bytes back to the caller.
+func bodyPolicy(resp *http.Response) (body []byte, retry bool, err error) {
+	defer func() { _ = resp.Body.Close() }()
+	body, readErr := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusGatewayTimeout {
+		return nil, false, fmt.Errorf("gateway timeout (body read: %w)", readErr)
+	}
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {
+		if strings.Contains(string(body), `"code"`) {
+			return body, false, fmt.Errorf("application error %d: %s", resp.StatusCode, body)
+		}
+		return body, true, fmt.Errorf("upstream %d", resp.StatusCode)
+	}
+	return body, false, nil
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestRetryDoBodyDependentDecision(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		body      io.Reader
+		wantCalls int
+	}{
+		{name: "gateway 502 without code", status: 502, body: strings.NewReader("<html>bad gateway</html>"), wantCalls: 2},
+		{name: "gateway 503 without code", status: 503, body: strings.NewReader(""), wantCalls: 2},
+		{name: "application 503 with code", status: 503, body: strings.NewReader(`{"error":{"code":"locked"}}`), wantCalls: 1},
+		{name: "504", status: 504, body: strings.NewReader(""), wantCalls: 1},
+		{name: "504 with unreadable body", status: 504, body: failingReader{}, wantCalls: 1},
+		{name: "200", status: 200, body: strings.NewReader("ok"), wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clock := &retryClock{}
+			var bodies []*retryBody
+			var lastBody []byte
+			err := btpingo.RetryDo(context.Background(), btpingo.RetryPolicy{MaxAttempts: 3, Clock: clock}, func(context.Context) (bool, error) {
+				// The first attempt answers tt's outcome; any retry answers 200.
+				resp := &http.Response{StatusCode: tt.status, Body: &retryBody{Reader: tt.body}}
+				if len(bodies) > 0 {
+					resp = &http.Response{StatusCode: http.StatusOK, Body: &retryBody{Reader: strings.NewReader("second attempt")}}
+				}
+				b := resp.Body.(*retryBody)
+				bodies = append(bodies, b)
+				body, retry, err := bodyPolicy(resp)
+				lastBody = body // captured, so the caller can use it after RetryDo
+				return retry, err
+			})
+			if len(bodies) != tt.wantCalls || len(clock.delays) != tt.wantCalls-1 {
+				t.Fatalf("calls = %d, waits = %d; want %d calls", len(bodies), len(clock.delays), tt.wantCalls)
+			}
+			for i, b := range bodies {
+				if b.closes != 1 {
+					t.Fatalf("body %d closed %d times, want exactly once (by fn; RetryDo leaves bodies to fn)", i, b.closes)
+				}
+			}
+			switch {
+			case tt.wantCalls == 2:
+				if err != nil || string(lastBody) != "second attempt" {
+					t.Fatalf("result = %v, body %q", err, lastBody)
+				}
+			case tt.status == http.StatusOK:
+				if err != nil || string(lastBody) != "ok" {
+					t.Fatalf("result = %v, body %q", err, lastBody)
+				}
+			default:
+				if err == nil {
+					t.Fatal("final failure lost")
+				}
+				if tt.status == http.StatusServiceUnavailable && !strings.Contains(string(lastBody), "locked") {
+					t.Fatalf("application error body not available to the caller: %q", lastBody)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryDoReturnsFinalErrorUnchanged(t *testing.T) {
+	sentinel := errors.New("still unavailable")
+	for _, attempts := range []int{-1, 0, 1, 3} {
+		t.Run(fmt.Sprint(attempts), func(t *testing.T) {
+			clock := &retryClock{}
+			calls := 0
+			err := btpingo.RetryDo(context.Background(), btpingo.RetryPolicy{MaxAttempts: attempts, Backoff: time.Second, Clock: clock}, func(context.Context) (bool, error) {
+				calls++
+				return true, sentinel
+			})
+			wantCalls := attempts
+			if attempts <= 0 {
+				wantCalls = 2
+			}
+			if err != sentinel || calls != wantCalls || len(clock.delays) != wantCalls-1 {
+				t.Fatalf("err = %v, calls = %d, waits = %d", err, calls, len(clock.delays))
+			}
+			for _, d := range clock.delays {
+				if d < time.Second/2 || d > time.Second {
+					t.Fatalf("jitter outside 0.5–1s: %s", d)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryDoCancellation(t *testing.T) {
+	final := errors.New("final")
+	for _, phase := range []string{phaseBeforeCall, phaseDuringCall, phaseFinalCall, phaseDuringWait, phaseReadyClock} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if phase == phaseBeforeCall {
+				cancel()
+			}
+			clock := &retryClock{wait: func() <-chan time.Time {
+				cancel()
+				ch := make(chan time.Time, 1)
+				if phase == phaseReadyClock {
+					ch <- time.Time{}
+				}
+				return ch
+			}}
+			calls := 0
+			err := btpingo.RetryDo(ctx, btpingo.RetryPolicy{Clock: clock}, func(context.Context) (bool, error) {
+				calls++
+				switch phase {
+				case phaseFinalCall:
+					cancel()
+					return false, final
+				case phaseDuringCall:
+					cancel()
+				}
+				return true, errors.New("retry me")
+			})
+			switch phase {
+			case phaseBeforeCall:
+				if err != context.Canceled || calls != 0 {
+					t.Fatalf("err = %v, calls = %d", err, calls)
+				}
+			case phaseFinalCall:
+				if err != final || calls != 1 {
+					t.Fatalf("final outcome replaced: err = %v, calls = %d", err, calls)
+				}
+			default:
+				if err != context.Canceled || calls != 1 {
+					t.Fatalf("err = %v, calls = %d", err, calls)
+				}
+			}
+			if wantWaits := cancelWaits(phase); len(clock.delays) != wantWaits {
+				t.Fatalf("waits = %d, want %d", len(clock.delays), wantWaits)
+			}
+		})
+	}
+}
+
+func TestRetryMutatingDo(t *testing.T) {
+	for _, idempotent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("idempotent=%v", idempotent), func(t *testing.T) {
+			clock := &retryClock{}
+			calls := 0
+			err := btpingo.RetryMutatingDo(context.Background(), btpingo.RetryPolicy{
+				MaxAttempts: 5, Idempotent: idempotent, Clock: clock,
+			}, func(context.Context) (bool, error) {
+				calls++
+				return true, io.ErrUnexpectedEOF
+			})
+			wantCalls := 1
+			if idempotent {
+				wantCalls = 5
+			}
+			if err != io.ErrUnexpectedEOF || calls != wantCalls || len(clock.delays) != wantCalls-1 {
+				t.Fatalf("err = %v, calls = %d, waits = %d; want %d calls", err, calls, len(clock.delays), wantCalls)
+			}
+		})
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/hochfrequenz/btpingo/internal/limitbody"
 	"github.com/hochfrequenz/btpingo/internal/onprem"
 	"github.com/hochfrequenz/btpingo/internal/pathsuffix"
+	"github.com/hochfrequenz/btpingo/internal/sapclient"
 )
 
 // DefaultDestinationName is the destination name a HandlerCaller serves
@@ -48,6 +49,9 @@ var (
 //     reading past the cap yields btpingo.ErrOnPremResponseTooLarge;
 //   - a 401 is retried once when the call has no body;
 //   - CallOnPremiseMutating runs the same CSRF handshake as the Service;
+//   - with WithSAPClient, sap-client is added to every request (CSRF
+//     fetch and 401 replay included) and a caller-supplied one fails
+//     with btpingo.ErrSAPClientConflict, as with btpingo.WithSAPClient;
 //   - the context is honoured.
 //
 // Not mirrored: destination, connectivity and authenticator handling
@@ -71,6 +75,8 @@ type HandlerCaller struct {
 	fault     func(*http.Request) error
 	csrfPath  string
 	noRetry   bool
+	sapClient string
+	hasClient bool
 
 	csrf   *onprem.CSRF
 	client *http.Client
@@ -100,6 +106,13 @@ func WithResponseSizeLimit(bytes int64) HandlerCallerOption {
 		}
 	}
 }
+
+// OnPremResponseSizeLimit returns the effective response-body cap, like
+// (*btpingo.Service).OnPremResponseSizeLimit: the WithResponseSizeLimit
+// value, or btpingo.DefaultOnPremResponseSizeLimit. With it, code that
+// sizes a backstop from the caller's limit behaves the same against this
+// double as against a Service.
+func (c *HandlerCaller) OnPremResponseSizeLimit() int64 { return c.limit }
 
 // WithUserAgent sets the User-Agent sent when the caller supplies none,
 // like btpingo.WithUserAgent. An empty value keeps the default.
@@ -138,6 +151,17 @@ func WithRetry401(retry bool) HandlerCallerOption {
 	return func(c *HandlerCaller) { c.noRetry = !retry }
 }
 
+// WithSAPClient adds sap-client=<client> to every request, like
+// btpingo.WithSAPClient for the one destination this caller serves:
+// the CSRF fetch and the 401 replay carry it too, and a call whose path
+// or headers already carry sap-client fails with
+// btpingo.ErrSAPClientConflict. client must be exactly three digits;
+// NewHandlerCaller fails otherwise, and when the CSRF fetch path
+// carries sap-client itself.
+func WithSAPClient(client string) HandlerCallerOption {
+	return func(c *HandlerCaller) { c.sapClient, c.hasClient = client, true }
+}
+
 // WithTransportFault installs a hook that runs on every request after
 // it has been built (so it sees the filtered headers) and before it is
 // sent. A non-nil error is returned from the call as if the transport
@@ -159,6 +183,14 @@ func NewHandlerCaller(h http.Handler, opts ...HandlerCallerOption) (*HandlerCall
 	}
 	for _, o := range opts {
 		o(c)
+	}
+	if c.hasClient {
+		if !sapclient.Valid(c.sapClient) {
+			return nil, fmt.Errorf("btpingotest: WithSAPClient: client %q is not exactly three digits", c.sapClient)
+		}
+		if sapclient.InPath(c.csrfPath) {
+			return nil, fmt.Errorf("btpingotest: %w: CSRF fetch path %q carries sap-client", btpingo.ErrSAPClientConflict, c.csrfPath)
+		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -201,6 +233,11 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 	if destName != c.dest {
 		return nil, fmt.Errorf("destination lookup: %w", fmt.Errorf("%w: %q", btpingo.ErrDestinationNotFound, destName))
 	}
+	if c.hasClient {
+		if err := sapclient.Check(pathSuffix, headers, btpingo.ErrSAPClientConflict); err != nil {
+			return nil, err
+		}
+	}
 	resp, err := c.callOnce(ctx, method, pathSuffix, headers, body)
 	if err != nil {
 		return nil, err
@@ -218,6 +255,13 @@ func (c *HandlerCaller) CallOnPremise(ctx context.Context, destName, method, pat
 // CSRF handshake as btpingo.Service (token fetch, session cookies, one
 // retry on 403 with X-CSRF-Token: Required); the logic is shared.
 func (c *HandlerCaller) CallOnPremiseMutating(ctx context.Context, destName, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
+	// Like the Service, only the destination the client is configured
+	// for is checked; an unknown name fails as not found further down.
+	if c.hasClient && destName == c.dest {
+		if err := sapclient.Check(pathSuffix, headers, btpingo.ErrSAPClientConflict); err != nil {
+			return nil, err
+		}
+	}
 	return c.csrf.Do(ctx, c.CallOnPremise, destName, method, pathSuffix, headers, body)
 }
 
@@ -228,6 +272,9 @@ func (c *HandlerCaller) callOnce(ctx context.Context, method, pathSuffix string,
 			pathSuffix = "/" + pathSuffix
 		}
 		target += pathSuffix
+	}
+	if c.hasClient {
+		target = sapclient.Append(target, c.sapClient)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, body)
 	if err != nil {

@@ -22,18 +22,22 @@ const (
 	OnPremFailureTimeout             OnPremFailureKind = "timeout"
 	OnPremFailureCanceled            OnPremFailureKind = "canceled"
 	OnPremFailureTransport           OnPremFailureKind = "transport_error"
+	OnPremFailureSAPClientConflict   OnPremFailureKind = "sap_client_conflict"
 )
 
 // ClassifyOnPremError maps an error from [Service.CallOnPremise] or
 // [Service.CallOnPremiseMutating] to a typed kind plus a stable,
-// client-safe detail string suitable for the huma 502 envelope's
-// `detail` field. Returns ("", "") when err is nil — callers should
+// client-safe detail string suitable for an error envelope's message.
+// Which HTTP status goes with each kind is a separate question:
+// [RecommendedStatus] answers it (not every kind is a 502). Returns
+// ("", "") when err is nil — callers should
 // guard the err themselves; this is a classifier, not a status check.
 //
 // Recognised branches (in priority order):
 //
 //   - errors.Is(err, [ErrDestinationNotFound])     → ([OnPremFailureDestinationNotFound], "destination not found")
 //   - errors.Is(err, [ErrOnPremResponseTooLarge])  → ([OnPremFailureResponseTooLarge],    "on-premise response exceeded configured size limit")
+//   - errors.Is(err, [ErrSAPClientConflict])       → ([OnPremFailureSAPClientConflict],   "sap-client supplied twice")
 //   - errors.Is(err, context.DeadlineExceeded)     → ([OnPremFailureTimeout],             "on-premise call timed out")
 //   - errors.Is(err, context.Canceled)             → ([OnPremFailureCanceled],            "on-premise call canceled")
 //   - default                                      → ([OnPremFailureTransport],           "on-premise transport error")
@@ -55,6 +59,10 @@ func ClassifyOnPremError(err error) (OnPremFailureKind, string) {
 		return OnPremFailureDestinationNotFound, "destination not found"
 	case errors.Is(err, ErrOnPremResponseTooLarge):
 		return OnPremFailureResponseTooLarge, "on-premise response exceeded configured size limit"
+	case errors.Is(err, ErrSAPClientConflict):
+		// A caller bug caught before anything was sent: not a
+		// transport fault, and not worth retrying.
+		return OnPremFailureSAPClientConflict, "sap-client supplied twice"
 	case errors.Is(err, context.DeadlineExceeded):
 		return OnPremFailureTimeout, "on-premise call timed out"
 	case errors.Is(err, context.Canceled):

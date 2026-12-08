@@ -50,6 +50,15 @@ jobs:
           if grep -E '^(connectrpc.com/|google.golang.org/genproto)' <<<"$deps"; then
             echo "::error::root package and ginpingo must not depend on connect or genproto" >&2; exit 1
           fi
+      - name: Core, ginpingo, grpcpingo and btpingotest must not depend on huma
+        run: |
+          set -euo pipefail
+          # only humapingo may pull in huma; a gin- or connect-only service
+          # must not get it through the core or its own adapter
+          deps=$(go list -deps -test . ./ginpingo ./grpcpingo ./btpingotest)
+          if grep -E '^github.com/danielgtaylor/huma' <<<"$deps"; then
+            echo "::error::root package, ginpingo, grpcpingo and btpingotest must not depend on huma" >&2; exit 1
+          fi
       - name: Library code must not import btpingotest
         run: |
           set -euo pipefail

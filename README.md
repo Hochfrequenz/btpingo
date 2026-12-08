@@ -30,7 +30,10 @@ env, err := btpingo.LoadEnv() // VCAP_SERVICES: xsuaa, destination, connectivity
 if err != nil {
 	log.Fatal(err)
 }
-svc, err := btpingo.NewService(env, btpingo.WithUserAgent("my-service/1.0"))
+svc, err := btpingo.NewService(env,
+	btpingo.WithUserAgent("my-service/1.0"),
+	btpingo.WithSAPClient("MY_SAP_DESTINATION", "<client>"), // three digits, see below
+)
 if err != nil {
 	log.Fatal(err)
 }
@@ -44,7 +47,7 @@ r.Use(ginpingo.RequestID())
 api := r.Group("/api", ginpingo.JWT(validator))
 api.GET("/ping", func(c *gin.Context) {
 	resp, err := svc.CallOnPremise(c.Request.Context(), "MY_SAP_DESTINATION",
-		http.MethodGet, "/sap/bc/ping?sap-client=100", nil, nil)
+		http.MethodGet, "/sap/bc/ping", nil, nil)
 	if err != nil {
 		ginpingo.AbortError(c, http.StatusBadGateway, btpingo.CodeUpstreamUnreachable,
 			"on-premise system unreachable", err)
@@ -55,15 +58,33 @@ api.GET("/ping", func(c *gin.Context) {
 })
 ```
 
+### sap-client
+
+An ICF node logs the user on in the client named by `sap-client`. Without it, the client fixed in the ICF service's logon data decides, otherwise the system's `login/system_client`, which differs from system to system. A wrong client answers 401 when the user does not exist there (it looks like a wrong password) or 200 with real data from the wrong client when it does. Destinations usually carry no client, and btpingo does not read the Destination service's `sap-client` property: set it, or the system default decides.
+
+`btpingo.WithSAPClient(destName, client)` appends `sap-client=<client>` to every on-prem request for `destName`: `CallOnPremise`, `CallOnPremiseMutating`, the CSRF fetch and the 401 replay. `client` must be exactly three digits (`NewService` fails otherwise). Repeat the option for each destination; their clients may differ. The configured client is the only one sent: a call for that destination whose path or headers already carry `sap-client` fails with `ErrSAPClientConflict` before anything is sent (`ClassifyOnPremError` reports it as `sap_client_conflict`, not as a transport error), and `NewService` fails when the option is set and `WithCSRFFetchPath` carries `sap-client`. Destinations without the option are unchanged. `btpingotest.WithSAPClient(client)` does the same for `HandlerCaller`. To verify the client, have the backend report the one it ran in (e.g. `sy-mandt` in a status endpoint).
+
 ### 401 handling
 
 On a 401, `CallOnPremise` drops the cached connectivity token and destination. A body-less call is then replayed once with fresh values; a call with a body is not replayed (the next call heals itself). The replay costs a second logon at the SAP system when the destination password is wrong. `btpingo.WithRetry401(false)` returns the first 401 as-is (caches are still dropped); `btpingotest.WithRetry401(false)` does the same for `HandlerCaller`.
 
 `btpingo.Origin401(resp)` tells where a 401 came from, from the headers alone: `Origin401OnPrem` if the response has a `WWW-Authenticate` challenge (the ICF node rejected the credentials), `Origin401Proxy` if it has none (most likely the connectivity proxy rejected btpingo's bearer token, which self-heals), `Origin401None` for any other status. This is a heuristic: it relies on RFC 9110 requiring a challenge on an origin server's 401, and an on-prem system that omits it is reported as `Origin401Proxy`. The proxy's actual answer has not been verified against a live system and must be checked before relying on it; 407 and 403 are not classified. Call `Origin401` on the response before reading or dropping it. Act on a rejected logon (e.g. open a circuit breaker) only on `Origin401OnPrem`.
 
+### Gone clients
+
+A client that disconnects cancels the request context, and the on-prem call returns an error wrapping `context.Canceled`. `btpingo.IsClientGone(ctx, err)` reports this: `err` wraps `context.Canceled` and the request's own `ctx` is cancelled. A `Canceled` while the request is still alive (an upstream, or a shared call whose leader's client left) is not "gone", and `context.DeadlineExceeded` never is. `ginpingo.AbortError` applies it: for a gone client it logs one INFO `client disconnected` line instead of an ERROR, records status 499 (`btpingo.StatusClientClosedRequest`) for the access log and writes no body. huma handlers call `IsClientGone` themselves.
+
 Handlers should depend on the `OnPremCaller` (reads) or `OnPremMutator` (writes with CSRF) interface, not on `*Service`. Then a test can pass a one-method fake.
 
-The full API surface is listed in the package documentation: [`btpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo), [`btpingo/ginpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/ginpingo), [`btpingo/grpcpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/grpcpingo).
+Choose the interface by the call's effect, not by its HTTP verb. A POST that only reads, for example because its input does not fit in a URL, goes through `CallOnPremise`: it accepts any method and body and runs no CSRF handshake. `CallOnPremiseMutating` always fetches a CSRF token first (once per destination, then cached until SAP asks for a new one), with a GET on `WithCSRFFetchPath` (default `/sap/bc/adt/discovery`). If the fetch gets a non-2xx answer or no token, the call is never sent and the error classifies as `transport_error`, which reads like a network fault, and `Retryable` accepts it (a fetch that times out or is canceled keeps its own kind). This happens when:
+
+- the fetch answers 2xx without an `X-CSRF-Token` header, i.e. the ICF node issues no token (to be expected when its CSRF protection is switched off; inferred, not measured);
+- the fetch path does not exist on that node (the default exists only where ADT is served);
+- the fetch is rejected with 401, for instance because it reached a SAP client the technical user does not exist in. Like any body-less 401 it is replayed once unless `WithRetry401(false)` is set, so a wrong password costs two failed logons per fetch. A failed fetch caches nothing, so that repeats on every mutating call.
+
+Point `WithCSRFFetchPath` at the cheapest GET on the same ICF node as the mutating endpoints, and make sure the fetch reaches the right client. A `sap-client` written into the fetch path applies to every destination of the `Service`.
+
+The full API surface is listed in the package documentation: [`btpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo), [`btpingo/ginpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/ginpingo), [`btpingo/grpcpingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/grpcpingo), [`btpingo/humapingo`](https://pkg.go.dev/github.com/hochfrequenz/btpingo/humapingo).
 
 ## ginpingo
 
@@ -82,6 +103,31 @@ if !ginpingo.BindStrictJSON(c, &input,
 ```
 
 The default limit is `DefaultMaxBodyBytes` (1 MiB); `WithMaxBytes` sets a per-call limit without overriding a smaller `MaxBodySize` middleware limit. Overflow yields 413 `CodeRequestTooLarge`. Empty, malformed, type-mismatched, or trailing JSON yields 400 `CodeInvalidRequest`; `WithDisallowUnknownFields` also rejects unknown struct fields. Client messages are stable and generic; underlying errors are logged server-side via `AbortError`. Binding-tag validation is not performed.
+
+## humapingo (huma)
+
+`humapingo` makes a [huma](https://github.com/danielgtaylor/huma) API answer every error as the same envelope `ginpingo.AbortError` writes, as `application/json` with `request_id`, huma's own 422/400 validation errors included. Without it huma answers its own errors as `application/problem+json` without a request ID.
+
+```go
+humapingo.Install() // once, in main, before the first huma.Register
+
+r := gin.New()
+r.Use(ginpingo.RequestID())
+api := humagin.New(r, huma.DefaultConfig("My API", "1.0.0"))
+huma.Register(api, op, func(ctx context.Context, in *Input) (*Output, error) {
+	return nil, humapingo.Error(ctx, http.StatusConflict, CodeInvoiceLocked, "invoice is locked")
+})
+```
+
+- `Install` assigns huma's package-level `huma.NewError` and `huma.NewErrorWithContext`. That is process-global: call it once from `main` before any `huma.Register` (huma reads `NewError` at registration to publish the error schema) and never after the server starts. It runs at most once; options of later calls are ignored. `WithStatusCode(status, code)` maps a status huma raises itself to a code of your own.
+- Return `humapingo.Error(ctx, status, code, msg)` from handlers. huma's own helpers (`huma.Error404NotFound`, …) have no context, so their envelope has an empty `request_id`.
+- No error text reaches the client: only the structured fields of `huma.ErrorDetail` (location, message, the value the caller sent) are folded into `message`, e.g. `validation failed: query.limit: expected number >= 1 (got 0)`.
+- `huma.DefaultConfig` adds a `$schema` key to every body, errors included; `cfg.CreateHooks = nil` removes it.
+- The published OpenAPI document describes the error as the envelope under `application/json`, as the schemas `ErrorResponse` and `ErrorDetail`; an API with its own types of those names must rename them.
+- Errors kept from the client are logged once at ERROR (`api error`, with `request_id`), like `AbortError`; for huma's context-free helpers the `request_id` is empty there too. A resolver may return `humapingo.Error`; its code and message are kept. A resolver's plain error is no longer shown to the client: return `*huma.ErrorDetail` for client-facing text.
+- `humapingo` lives in the root module, so huma (v2.39.1 or newer) is in the module graph of every btpingo consumer; only services that import `humapingo` compile it.
+
+Domain error codes: declare `const CodeInvoiceLocked btpingo.ErrorCode = "invoice_locked"` in your own package; lowercase snake_case, stable once released, never a built-in name. See the `btpingo` package documentation, "Domain error codes".
 
 ## grpcpingo (gRPC / Connect)
 
