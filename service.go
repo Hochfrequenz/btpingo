@@ -344,7 +344,7 @@ func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffi
 		return nil, fmt.Errorf("destination lookup: %w", err)
 	}
 
-	resp, err := s.breaker.Guard(ctx, destName, func(ctx context.Context) (*http.Response, error) {
+	resp, err := s.breaker.guard(ctx, destName, s.onPremClient.Timeout, func(ctx context.Context) (*http.Response, error) {
 		return s.callOnce(ctx, dest, method, pathSuffix, headers, body)
 	})
 	if err != nil {

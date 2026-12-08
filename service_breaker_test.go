@@ -142,3 +142,31 @@ func Test_HandlerCaller_LogonBreaker_GuardsTheCSRFFetch(t *testing.T) {
 		t.Fatalf("hits %d, state %v", hits.Load(), b.State(btpingotest.DefaultDestinationName))
 	}
 }
+
+// A verifier that runs into the Service's on-premise timeout starts the
+// short unverified gap (see also breaker_internal_test.go for the
+// timeout fallback itself).
+func Test_Service_LogonBreaker_ServiceTimeoutStartsTheUnverifiedGap(t *testing.T) {
+	sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(sap.Close)
+	s := newBTPStackRoutedThrough(t, sap.URL)
+	b := btpingo.NewLogonBreaker()
+	svc, err := btpingo.NewService(s.Env, btpingo.WithLogonBreaker(b), btpingo.WithOnPremiseTimeout(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = svc.CallOnPremise(context.Background(), "D", http.MethodGet, "/slow", nil, nil)
+	if err == nil || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("the verifier must time out after the Service's 100ms: err %v after %v", err, time.Since(start))
+	}
+	// A breaker-own timeout starts the short unverified gap.
+	if !errors.Is(b.Paused("D"), btpingo.ErrLogonUnverified) {
+		t.Fatalf("Paused = %v", b.Paused("D"))
+	}
+}

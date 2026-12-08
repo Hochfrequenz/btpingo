@@ -363,7 +363,7 @@ func Test_Breaker_StrippedChallengeBoundStaysBelowSAPDefault(t *testing.T) {
 }
 
 // A challenged 401 opens, then the probe's challenge is stripped: it must
-// still count, or one probe per MinProbeRetry would get through.
+// still count, or one probe per ProbeRetryCap would get through.
 func Test_Breaker_StrippedChallengeOnTheProbeLatches(t *testing.T) {
 	r := newRig(replies(func(n int) (*http.Response, error) { return answer(401, n == 1) }), 15*time.Minute)
 	r.callN(50, time.Minute)
@@ -528,7 +528,7 @@ func Test_Breaker_PanickingProbeFreesTheSlot(t *testing.T) {
 
 func Test_Breaker_ProbeThatLearnedNothingBacksOff(t *testing.T) {
 	for name, tc := range map[string]struct{ interval, wait time.Duration }{
-		"long interval is capped": {15 * time.Minute, btpingo.MinProbeRetry},
+		"long interval is capped": {15 * time.Minute, btpingo.ProbeRetryCap},
 		"short interval is kept":  {20 * time.Second, 20 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -710,13 +710,15 @@ func Test_Breaker_CancelledCallerIsNotHandedAProbeOrVerifierSlot(t *testing.T) {
 	r.wantState(t, btpingo.BreakerClosed)
 }
 
-func Test_Breaker_UnverifiedGapAfterAVerifierThatFailed(t *testing.T) {
+func timedOut(int) (*http.Response, error) { return nil, context.DeadlineExceeded }
+
+func Test_Breaker_UnverifiedGapAfterAVerifierThatTimedOut(t *testing.T) {
 	for name, tc := range map[string]struct{ interval, gap time.Duration }{
-		"capped":        {15 * time.Minute, btpingo.MinProbeRetry},
+		"capped":        {15 * time.Minute, btpingo.ProbeRetryCap},
 		"short is kept": {20 * time.Second, 20 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newRig(replies(refused), tc.interval)
+			r := newRig(replies(timedOut), tc.interval)
 			_ = r.call(context.Background())
 			for i := 0; i < 10; i++ {
 				err := r.call(context.Background())
@@ -906,4 +908,34 @@ func Test_Breaker_VerdictHookCanPeekTheBody(t *testing.T) {
 		t.Fatalf("caller saw %q", body)
 	}
 	r.wantState(t, btpingo.BreakerClosed)
+}
+
+// Errors that are not the breaker's own call timeout leave no gap: the
+// next call simply becomes the verifier. A caller's own short deadline
+// (a readiness probe, say) must not freeze every other call.
+func Test_Breaker_NoUnverifiedGapAfterOtherVerifierErrors(t *testing.T) {
+	t.Run("transport error", func(t *testing.T) {
+		r := newRig(replies(refused), time.Minute)
+		r.callN(3, 0)
+		r.wantCalls(t, 3)
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		r := newRig(replies(func(n int) (*http.Response, error) {
+			if n == 1 {
+				time.Sleep(30 * time.Millisecond) // past the caller's deadline
+				return timedOut(n)
+			}
+			return ok(n)
+		}), time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		_ = r.call(ctx)
+		if err := r.b.Paused(dest); err != nil {
+			t.Fatalf("a caller's own deadline must not start the gap: %v", err)
+		}
+		if err := r.call(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r.wantState(t, btpingo.BreakerClosed)
+	})
 }

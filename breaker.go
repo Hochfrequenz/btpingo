@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -67,20 +68,26 @@ import (
 //
 // A probe or verifier that learns nothing (an error, a timeout, an
 // answer with [VerdictNone]) is not a verdict. The next probe is due
-// after min(interval, [MinProbeRetry]), never at once, so a flapping
-// chain cannot turn every request into a probe. After an unverified
-// call that failed with an error, other calls fail with
-// [ErrLogonUnverified] for the same gap rather than queue up behind
-// successive verifiers that each may run into a timeout; after an
-// unverified call that got an answer with [VerdictNone], the next call
-// simply becomes the verifier.
+// after min(interval, [ProbeRetryCap]), never at once, so a flapping
+// chain cannot turn every request into a probe. While UNVERIFIED, the
+// next waiting call simply becomes the verifier, with one exception:
+// after a verifier that ran into the breaker's own call timeout (not its
+// caller's deadline), other calls fail with [ErrLogonUnverified] for
+// the same gap rather than queue up behind successive verifiers that
+// each wait for the full timeout.
+//
+// Under [DefaultVerdict] only a 2xx or a 401 ends UNVERIFIED: an app
+// whose first answers are mostly other statuses stays serialised (one
+// call at a time) until one arrives. Supply a [WithVerdict] that accepts
+// the backend's own error answers if that matters.
 //
 // The probe and the verifier are detached from their caller's
 // cancellation, so a client that hangs up cannot turn the one call that
-// tests the logon into "learned nothing". They keep the caller's
-// deadline, and are bounded by [WithBreakerCallTimeout] when the caller
-// has none. The wait of a call for the verifier's verdict is bounded the
-// same way.
+// tests the logon into "learned nothing". Their deadline is the earlier
+// of the caller's deadline and now + the call timeout
+// ([WithBreakerCallTimeout]; under [WithLogonBreaker] the Service's
+// on-premise timeout unless set explicitly). The wait of a call for the
+// verifier's verdict is bounded by the same call timeout.
 //
 // # The bounds on failed logons
 //
@@ -108,7 +115,10 @@ import (
 // and 3 + L < login/fails_to_user_lock if the challenge may be
 // stripped. All of this assumes SAP's counter starts at zero; failed
 // logons by anyone else on the same user since its last successful
-// logon shrink the margin.
+// logon shrink the margin. The bounds count answered attempts: a probe
+// or verifier whose logon failed at SAP but whose answer was lost (a
+// timeout or a reset connection) is not seen as a rejection, and such an
+// attempt recurs every min(interval, ProbeRetryCap).
 //
 // # Wiring
 //
@@ -155,9 +165,9 @@ const DefaultBreakerInterval = 15 * time.Minute
 // the bounds in the LogonBreaker documentation.
 const DefaultLatchAfter = 1
 
-// MinProbeRetry caps the pause after a probe that learned nothing: the
-// next probe is due after min(interval, MinProbeRetry).
-const MinProbeRetry = time.Minute
+// ProbeRetryCap caps the pause after a probe that learned nothing: the
+// next probe is due after min(interval, ProbeRetryCap).
+const ProbeRetryCap = time.Minute
 
 // proxyRunLimit is how many proxy-classified 401s in a row open the
 // breaker anyway. If something strips the challenge, every logon
@@ -172,10 +182,10 @@ const proxyRunLimit = 3
 var ErrLogonRejected = errors.New("on-premise logon rejected: calls are paused")
 
 // ErrLogonUnverified is what a [LogonBreaker] refuses calls with in the
-// short gap after an unverified call failed with an error: nothing is
+// short gap after an unverified call ran into the call timeout: nothing is
 // known about the logon yet, so this is an upstream failure (502), not a
 // rejection.
-var ErrLogonUnverified = errors.New("on-premise logon not verified yet: the last attempt failed")
+var ErrLogonUnverified = errors.New("on-premise logon not verified yet: the last attempt timed out")
 
 // Verdict is what one on-premise answer says about the destination's
 // logon.
@@ -271,7 +281,7 @@ func (s BreakerState) String() string {
 type LogonGate interface {
 	// Paused returns ErrLogonRejected while calls to destName are refused
 	// (open with the probe not due or running, or latched),
-	// ErrLogonUnverified in the gap after an unverified call failed, and
+	// ErrLogonUnverified in the gap after an unverified call timed out, and
 	// nil otherwise.
 	Paused(destName string) error
 	// State reports the breaker state of destName.
@@ -321,10 +331,11 @@ func WithVerdict(f func(*http.Response) Verdict) BreakerOption {
 	return func(b *LogonBreaker) { b.verdict = f }
 }
 
-// WithBreakerCallTimeout bounds a detached probe or verifier whose caller
-// has no deadline, and the wait of other calls for the verifier's
-// verdict. Zero or negative resets to DefaultOnPremiseTimeout. A
-// caller's own shorter deadline always wins.
+// WithBreakerCallTimeout bounds a detached probe or verifier (a caller's
+// own earlier deadline wins) and the wait of other calls for the
+// verifier's verdict. Zero or negative resets to the default: the
+// Service's on-premise timeout ([WithOnPremiseTimeout]) under
+// [WithLogonBreaker], DefaultOnPremiseTimeout otherwise.
 func WithBreakerCallTimeout(d time.Duration) BreakerOption {
 	return func(b *LogonBreaker) { b.callTimeout = d }
 }
@@ -348,10 +359,20 @@ func NewLogonBreaker(opts ...BreakerOption) *LogonBreaker {
 	if b.verdict == nil {
 		b.verdict = DefaultVerdict
 	}
-	if b.callTimeout <= 0 {
-		b.callTimeout = DefaultOnPremiseTimeout
-	}
+	// callTimeout stays 0 when unset: timeoutOr picks the default.
 	return b
+}
+
+// timeoutOr returns the configured call timeout, or fallback if none was
+// set (fallback <= 0: DefaultOnPremiseTimeout).
+func (b *LogonBreaker) timeoutOr(fallback time.Duration) time.Duration {
+	switch {
+	case b.callTimeout > 0:
+		return b.callTimeout
+	case fallback > 0:
+		return fallback
+	}
+	return DefaultOnPremiseTimeout
 }
 
 // PeekBody reads up to limit bytes of resp.Body and puts them back, so
@@ -384,7 +405,10 @@ type readCloser struct {
 // breaker. Only CallOnPremise is guarded; use [WithLogonBreaker] on a
 // Service to cover mutating calls and their CSRF fetch too. Switch off
 // next's own 401 replay (WithRetry401(false)), which the breaker cannot
-// see.
+// see. The breaker keeps state for every destination name it is called
+// with, before next validates it: do not feed it unvalidated,
+// request-derived names (the Service path looks the destination up
+// first).
 func (b *LogonBreaker) Wrap(next OnPremCaller) OnPremCaller {
 	return breakerCaller{b: b, next: next}
 }
@@ -411,36 +435,46 @@ type breakerGuardKey struct{}
 // Guard of the same breaker passes through. A nil breaker runs call
 // with ctx.
 func (b *LogonBreaker) Guard(ctx context.Context, destName string, call func(context.Context) (*http.Response, error)) (*http.Response, error) {
+	return b.guard(ctx, destName, 0, call)
+}
+
+// guard is Guard with the Service's on-premise timeout as the fallback
+// call timeout.
+func (b *LogonBreaker) guard(ctx context.Context, destName string, fallback time.Duration, call func(context.Context) (*http.Response, error)) (*http.Response, error) {
 	if b == nil || ctx.Value(breakerGuardKey{}) == b {
 		return call(ctx)
 	}
+	timeout := b.timeoutOr(fallback)
 	d := b.dest(destName)
-	t, err := d.admit(ctx, b)
+	t, err := d.admit(ctx, b, timeout)
 	if err != nil {
 		return nil, err
 	}
 	callCtx := context.WithValue(ctx, breakerGuardKey{}, b)
 	cancel := context.CancelFunc(func() {})
 	if t.detach() {
-		dl := time.Now().Add(b.callTimeout)
+		dl := time.Now().Add(timeout)
 		if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
 			dl = cdl
 		}
 		callCtx, cancel = context.WithDeadline(context.WithoutCancel(callCtx), dl)
 	}
-	verdict, status, gotResp, handedOff := VerdictNone, 0, false, false
+	verdict, status, timedOut, handedOff := VerdictNone, 0, false, false
 	// Report on every exit, a panic included (it stays VerdictNone).
 	defer func() {
 		if !handedOff {
 			cancel()
 		}
-		d.done(ctx, b, t, verdict, status, gotResp)
+		d.done(ctx, b, t, verdict, status, timedOut)
 	}()
 	resp, err := call(callCtx)
 	if err != nil || resp == nil {
+		// Only the breaker's own call timeout, not the caller's deadline
+		// or cancellation, nor a body or authenticator error.
+		timedOut = err != nil && ctx.Err() == nil && isTimeout(err)
 		return resp, err
 	}
-	gotResp, status = true, resp.StatusCode
+	status = resp.StatusCode
 	verdict = b.verdict(resp)
 	if t.detach() && resp.Body != nil {
 		// The detached context must live until the caller has read the body.
@@ -448,6 +482,11 @@ func (b *LogonBreaker) Guard(ctx context.Context, destName string, call func(con
 		handedOff = true
 	}
 	return resp, nil
+}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 }
 
 type cancelOnClose struct {
@@ -539,10 +578,10 @@ type destBreaker struct {
 	epoch uint64
 }
 
-func (d *destBreaker) admit(ctx context.Context, b *LogonBreaker) (ticket, error) {
+func (d *destBreaker) admit(ctx context.Context, b *LogonBreaker, timeout time.Duration) (ticket, error) {
 	// The wait for a verdict is bounded like a call: an ordinary request
 	// context has no deadline.
-	ctx, cancel := context.WithTimeout(ctx, b.callTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
 		// A caller that is already gone must not take a probe or verifier
@@ -615,7 +654,7 @@ func (d *destBreaker) state() BreakerState {
 }
 
 // done reports the outcome of an admitted call.
-func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Verdict, status int, gotResp bool) {
+func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Verdict, status int, timedOut bool) {
 	var logLine func() // run after Unlock: logging must not hold the lock
 	d.mu.Lock()
 	now := b.now()
@@ -631,7 +670,7 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 			// While open only the probe is admitted (stale answers were
 			// discarded above), so this answered the probe. It counts
 			// whatever opened the breaker: a stripped challenge on the
-			// probe must not let one probe per MinProbeRetry through.
+			// probe must not let one probe per ProbeRetryCap through.
 			if d.proxyRun >= proxyRunLimit || d.open {
 				rejected, fallback = true, true
 			}
@@ -699,14 +738,14 @@ func (d *destBreaker) done(ctx context.Context, b *LogonBreaker, t ticket, v Ver
 	case t.probe:
 		// Learned nothing: free the slot, but not a probe again at once.
 		d.probing = false
-		d.nextProbe = now.Add(min(interval, MinProbeRetry))
+		d.nextProbe = now.Add(min(interval, ProbeRetryCap))
 	}
 	if t.verifier {
 		d.verifying = false
-		if !d.verified && !gotResp {
-			// Failed without an answer: refuse for a short gap rather than
+		if !d.verified && timedOut {
+			// Ran into the call timeout: refuse for a short gap rather than
 			// queue calls behind successive verifiers.
-			d.nextVerifier = now.Add(min(interval, MinProbeRetry))
+			d.nextVerifier = now.Add(min(interval, ProbeRetryCap))
 		}
 		close(d.wake)
 		d.wake = make(chan struct{})

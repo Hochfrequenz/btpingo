@@ -101,7 +101,7 @@
 //     [WithBreakerNow], [WithBreakerCallTimeout]
 //   - [Verdict], [DefaultVerdict], [PeekBody], [BreakerState]
 //   - [ErrLogonRejected], [ErrLogonUnverified], [OnPremFailureLogonRejected], [CodeSAPLogonRejected]
-//   - [DefaultBreakerInterval], [DefaultLatchAfter], [MinProbeRetry]
+//   - [DefaultBreakerInterval], [DefaultLatchAfter], [ProbeRetryCap]
 //
 // # Conservative retries
 //
