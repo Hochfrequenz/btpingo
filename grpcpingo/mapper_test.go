@@ -21,6 +21,7 @@ func Test_DefaultCodes(t *testing.T) {
 		btpingo.CodeMethodNotAllowed:    connect.CodeUnimplemented,
 		btpingo.CodeRequestTooLarge:     connect.CodeResourceExhausted,
 		btpingo.CodeUpstreamUnreachable: connect.CodeUnavailable,
+		btpingo.CodeSAPLogonRejected:    connect.CodeUnavailable,
 		btpingo.CodeInternal:            connect.CodeInternal,
 	}
 	got := grpcpingo.DefaultCodes()
@@ -124,4 +125,11 @@ func Test_Mapper_RecoverThroughHandlerAnswersEachProtocol(t *testing.T) {
 			t.Errorf("stream: %v %q", c, info.GetReason())
 		}
 	})
+}
+
+func Test_Mapper_LogonRejectedIsUnavailableWithItsReason(t *testing.T) {
+	c, info := errorInfoOf(t, grpcpingo.Mapper{Domain: testDomain}.Error(btpingo.CodeSAPLogonRejected, "x"))
+	if c != connect.CodeUnavailable || info.GetReason() != "sap_logon_rejected" {
+		t.Fatalf("got %v %q", c, info.GetReason())
+	}
 }

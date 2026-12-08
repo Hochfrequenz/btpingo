@@ -47,7 +47,7 @@
 //   - [ErrorEnvelope], [ErrorDetail], [ErrorCode]
 //   - [CodeInvalidRequest], [CodeUnauthorized], [CodeForbidden],
 //     [CodeNotFound], [CodeMethodNotAllowed], [CodeRequestTooLarge],
-//     [CodeUpstreamUnreachable], [CodeInternal]
+//     [CodeUpstreamUnreachable], [CodeInternal], [CodeSAPLogonRejected]
 //   - writers: github.com/hochfrequenz/btpingo/ginpingo.AbortError for gin,
 //     github.com/hochfrequenz/btpingo/humapingo for huma (its own
 //     validation errors included)

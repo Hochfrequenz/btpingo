@@ -248,7 +248,6 @@ func WithRetry401(retry bool) ServiceOption {
 // installs no breaker.
 func WithLogonBreaker(b *LogonBreaker) ServiceOption {
 	return func(o *serviceOptions) { o.breaker = b }
-
 }
 
 // ErrSAPClientConflict is returned by CallOnPremise and

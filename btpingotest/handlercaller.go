@@ -161,7 +161,6 @@ func WithRetry401(retry bool) HandlerCallerOption {
 // btpingo.DefaultOnPremiseTimeout).
 func WithLogonBreaker(b *btpingo.LogonBreaker) HandlerCallerOption {
 	return func(c *HandlerCaller) { c.breaker = b }
-
 }
 
 // WithSAPClient adds sap-client=<client> to every request, like
