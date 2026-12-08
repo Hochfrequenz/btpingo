@@ -161,8 +161,8 @@ func Test_Breaker_Defaults(t *testing.T) {
 	if btpingo.DefaultBreakerInterval != 15*time.Minute {
 		t.Fatalf("DefaultBreakerInterval = %v", btpingo.DefaultBreakerInterval)
 	}
-	// WithLatchAfter below 1 resets to the default: one probe latches.
-	r := newRig(replies(rejected), time.Minute, btpingo.WithLatchAfter(0))
+	// WithBreakerLatchAfter below 1 resets to the default: one probe latches.
+	r := newRig(replies(rejected), time.Minute, btpingo.WithBreakerLatchAfter(0))
 	r.callN(10, time.Minute)
 	r.wantCalls(t, 2)
 	r.wantState(t, btpingo.BreakerLatched)
@@ -363,7 +363,7 @@ func Test_Breaker_StrippedChallengeBoundStaysBelowSAPDefault(t *testing.T) {
 }
 
 // A challenged 401 opens, then the probe's challenge is stripped: it must
-// still count, or one probe per ProbeRetryCap would get through.
+// still count, or one probe per BreakerProbeRetryCap would get through.
 func Test_Breaker_StrippedChallengeOnTheProbeLatches(t *testing.T) {
 	r := newRig(replies(func(n int) (*http.Response, error) { return answer(401, n == 1) }), 15*time.Minute)
 	r.callN(50, time.Minute)
@@ -378,7 +378,7 @@ func Test_Breaker_ProxyUnauthorizedOnTheProbeLatchesAPausedBreaker(t *testing.T)
 			return answer(403, false)
 		}
 		return proxy401(n)
-	}), 15*time.Minute, btpingo.WithVerdict(pause403))
+	}), 15*time.Minute, btpingo.WithBreakerVerdict(pause403))
 	_ = r.call(context.Background()) // 403: opens
 	r.wantState(t, btpingo.BreakerOpen)
 	r.clk.advance(15 * time.Minute)
@@ -392,7 +392,7 @@ func Test_Breaker_ProxyUnauthorizedOnTheProbeLatchesAPausedBreaker(t *testing.T)
 func Test_Breaker_RaisedLatchCountsConsecutiveRejectedProbes(t *testing.T) {
 	const latch = 5
 	logs := captureLogs(t)
-	r := newRig(replies(rejected), time.Minute, btpingo.WithLatchAfter(latch))
+	r := newRig(replies(rejected), time.Minute, btpingo.WithBreakerLatchAfter(latch))
 	_ = r.call(context.Background())
 	r.clk.advance(30 * time.Second)
 	_ = r.call(context.Background()) // not due
@@ -419,7 +419,7 @@ func Test_Breaker_AcceptedProbeResetsTheRejectedProbeCount(t *testing.T) {
 			return ok(n)
 		}
 		return rejected(n)
-	}), time.Minute, btpingo.WithLatchAfter(3))
+	}), time.Minute, btpingo.WithBreakerLatchAfter(3))
 	_ = r.call(context.Background())
 	r.callN(2, time.Minute) // two rejected probes
 	accept.Store(true)
@@ -435,7 +435,7 @@ func Test_Breaker_AcceptedProbeResetsTheRejectedProbeCount(t *testing.T) {
 
 func Test_Breaker_PausedVerdictPausesButNeverLatches(t *testing.T) {
 	logs := captureLogs(t)
-	r := newRig(replies(func(int) (*http.Response, error) { return answer(403, false) }), time.Minute, btpingo.WithVerdict(pause403))
+	r := newRig(replies(func(int) (*http.Response, error) { return answer(403, false) }), time.Minute, btpingo.WithBreakerVerdict(pause403))
 	_ = r.call(context.Background())
 	r.wantCalls(t, 1)
 	r.callN(5, time.Minute)
@@ -451,7 +451,7 @@ func Test_Breaker_PausedProbeDoesNotAddToTheLatchCount(t *testing.T) {
 	status.Store(401)
 	r := newRig(replies(func(int) (*http.Response, error) {
 		return answer(int(status.Load()), status.Load() == 401)
-	}), time.Minute, btpingo.WithLatchAfter(3), btpingo.WithVerdict(pause403))
+	}), time.Minute, btpingo.WithBreakerLatchAfter(3), btpingo.WithBreakerVerdict(pause403))
 	_ = r.call(context.Background()) // opens
 	r.callN(2, time.Minute)          // two rejected probes
 	status.Store(403)
@@ -528,7 +528,7 @@ func Test_Breaker_PanickingProbeFreesTheSlot(t *testing.T) {
 
 func Test_Breaker_ProbeThatLearnedNothingBacksOff(t *testing.T) {
 	for name, tc := range map[string]struct{ interval, wait time.Duration }{
-		"long interval is capped": {15 * time.Minute, btpingo.ProbeRetryCap},
+		"long interval is capped": {15 * time.Minute, btpingo.BreakerProbeRetryCap},
 		"short interval is kept":  {20 * time.Second, 20 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -714,7 +714,7 @@ func timedOut(int) (*http.Response, error) { return nil, context.DeadlineExceede
 
 func Test_Breaker_UnverifiedGapAfterAVerifierThatTimedOut(t *testing.T) {
 	for name, tc := range map[string]struct{ interval, gap time.Duration }{
-		"capped":        {15 * time.Minute, btpingo.ProbeRetryCap},
+		"capped":        {15 * time.Minute, btpingo.BreakerProbeRetryCap},
 		"short is kept": {20 * time.Second, 20 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -897,7 +897,7 @@ func Test_Breaker_VerdictHookCanPeekTheBody(t *testing.T) {
 	}
 	r := newRig(replies(func(int) (*http.Response, error) {
 		return &http.Response{StatusCode: 403, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"code":"forbidden"}`))}, nil
-	}), time.Minute, btpingo.WithVerdict(verdict))
+	}), time.Minute, btpingo.WithBreakerVerdict(verdict))
 	resp, err := r.c.CallOnPremise(context.Background(), dest, http.MethodGet, "/", nil, nil)
 	if err != nil {
 		t.Fatal(err)

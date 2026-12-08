@@ -17,7 +17,7 @@ import (
 const DefaultReadinessTTL = 30 * time.Second
 
 // DefaultReadinessProbeTimeout caps one probe, independently of the
-// Service's on-premise timeout. Override with WithProbeTimeout.
+// Service's on-premise timeout. Override with WithReadinessProbeTimeout.
 const DefaultReadinessProbeTimeout = 10 * time.Second
 
 // readinessFlightKey is the singleflight key of the one shared probe.
@@ -54,15 +54,15 @@ func WithReadinessTTL(d time.Duration) ReadinessOption {
 	return func(o *readinessOptions) { o.ttl = d }
 }
 
-// WithProbeTimeout sets the deadline of one probe. The probe runs on a
+// WithReadinessProbeTimeout sets the deadline of one probe. The probe runs on a
 // context detached from the request, so this is its only bound. Keep it
 // below the TTL and well below the on-premise timeout of the API path.
 // Zero or negative resets to DefaultReadinessProbeTimeout.
-func WithProbeTimeout(d time.Duration) ReadinessOption {
+func WithReadinessProbeTimeout(d time.Duration) ReadinessOption {
 	return func(o *readinessOptions) { o.probeTimeout = d }
 }
 
-// WithGate sets a check that runs before the cache and the probe on
+// WithReadinessGate sets a check that runs before the cache and the probe on
 // every request. While gate returns a non-nil error, the Readiness
 // answers "not ready" without probing and drops its cached result, so a
 // "ready" from before the gate closed is not served after it opens
@@ -74,7 +74,7 @@ func WithProbeTimeout(d time.Duration) ReadinessOption {
 // and delay the breaker's own retry. The gate should return nil once
 // the breaker lets a call through again, so that the next readiness
 // request probes. A nil gate disables the check.
-func WithGate(gate func() error) ReadinessOption {
+func WithReadinessGate(gate func() error) ReadinessOption {
 	return func(o *readinessOptions) { o.gate = gate }
 }
 
@@ -96,7 +96,7 @@ func WithGate(gate func() error) ReadinessOption {
 //     own deadline, so a caller that hangs up does not cache "not ready";
 //   - a panicking probe is recovered, logged with its stack and cached
 //     as "not ready" instead of crashing the process;
-//   - an optional gate (WithGate) answers "not ready" without probing.
+//   - an optional gate (WithReadinessGate) answers "not ready" without probing.
 //
 // At most one probe runs at a time, also across Invalidate. Probe
 // failures are logged at ERROR with the error, once per probe; since

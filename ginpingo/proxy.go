@@ -50,6 +50,14 @@ func ProxyHandler(svc *btpingo.Service) gin.HandlerFunc {
 		} else {
 			resp, err = svc.CallOnPremise(c.Request.Context(), destName, c.Request.Method, suffix, c.Request.Header, c.Request.Body)
 		}
+		if errors.Is(err, btpingo.ErrSAPClientConflict) {
+			// The request carried sap-client on a destination configured
+			// with btpingo.WithSAPClient. Nothing was sent upstream and the
+			// cause is the request, so 400, logged at INFO (nil error).
+			AbortError(c, http.StatusBadRequest, btpingo.CodeInvalidRequest,
+				"sap-client is set by the service for this destination; remove it from the request", nil)
+			return
+		}
 		if errors.Is(err, btpingo.ErrLogonRejected) {
 			AbortError(c, http.StatusServiceUnavailable, btpingo.CodeSAPLogonRejected,
 				"on-premise logon rejected; calls are paused until an operator fixes the destination", err)

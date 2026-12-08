@@ -85,3 +85,30 @@ func Test_Service_ProxyHandler_Returns503WhileTheLogonBreakerIsOpen(t *testing.T
 	}
 	then.AssertThat(t, codes, is.EqualTo([]int{http.StatusUnauthorized, http.StatusServiceUnavailable}))
 }
+
+func Test_Service_ProxyHandler_Returns400OnCallerSAPClientConflict(t *testing.T) {
+	var hits int
+	sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(sap.Close)
+	s := testkit.NewBTPStack(t, fmt.Sprintf(`{
+		"destinationConfiguration":{"Name":"D","Type":"HTTP","URL":%q,"Authentication":"NoAuthentication","ProxyType":"OnPremise"}
+	}`, sap.URL))
+	s.OnPrem.Close()
+	s.OnPrem = sap
+	svc, err := btpingo.NewService(s.Env, btpingo.WithSAPClient("D", "001"))
+	then.AssertThat(t, err, is.Nil())
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Any("/api/sap/:destination/*path", ginpingo.ProxyHandler(svc))
+	req := httptest.NewRequest(http.MethodGet, "/api/sap/D/x", nil)
+	req.Header.Set("sap-client", "002")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	then.AssertThat(t, w.Code, is.EqualTo(http.StatusBadRequest))
+	then.AssertThat(t, strings.Contains(w.Body.String(), `"invalid_request"`), is.True())
+	then.AssertThat(t, hits, is.EqualTo(0))
+}

@@ -178,7 +178,7 @@ func Test_HandlerCaller_LogonBreaker_CSRFRequiredDoesNotPause(t *testing.T) {
 	var token atomic.Value
 	token.Store("t1")
 	var posts atomic.Int32
-	b := btpingo.NewLogonBreaker(btpingo.WithVerdict(func(resp *http.Response) btpingo.Verdict {
+	b := btpingo.NewLogonBreaker(btpingo.WithBreakerVerdict(func(resp *http.Response) btpingo.Verdict {
 		if resp.StatusCode == http.StatusForbidden {
 			return btpingo.VerdictPaused
 		}
@@ -316,7 +316,7 @@ func Test_Readiness_GatedOnTheLogonBreaker(t *testing.T) {
 			return errors.New("not ok")
 		}
 		return nil
-	}, btpingo.WithGate(b.Gate), btpingo.WithReadinessTTL(time.Millisecond))
+	}, btpingo.WithReadinessGate(b.Gate), btpingo.WithReadinessTTL(time.Millisecond))
 	if !ready.Ready(context.Background()) {
 		t.Fatal("first readiness")
 	}
