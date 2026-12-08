@@ -25,6 +25,7 @@
 //   - [OnPremCaller]                — interface handlers should depend on for reads
 //   - [OnPremMutator]               — interface handlers should depend on for writes (CSRF)
 //   - [*Service.Authenticators]     — registry accessor for startup wiring of SSO / PP / …
+//   - [*Service.OnPremResponseSizeLimit] — the effective response-size cap
 //   - [NewOnPremiseTransport], [ConnTokenProvider]
 //   - [ServiceOption], [WithUserAgent], [WithMgmtTimeout], [WithOnPremiseTimeout],
 //     [WithCSRFFetchPath], [WithDestinationCacheTTL], [WithOnPremResponseSizeLimit]
@@ -86,7 +87,8 @@
 //   - [OnPremFailureKind] — typed classifier; stable wire format
 //   - [OnPremFailureDestinationNotFound], [OnPremFailureResponseTooLarge],
 //     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport]
-//   - [ClassifyOnPremError] — (kind, detail) for huma 502 envelopes (err path)
+//   - [ClassifyOnPremError] — (kind, detail) for error envelopes (err path)
+//   - [RecommendedStatus], [StatusClientClosedRequest] — recommended HTTP status per kind
 //   - [Origin401], [Origin401Kind] ([Origin401None], [Origin401OnPrem], [Origin401Proxy]) —
 //     where a 401 response came from (response path, heuristic)
 //   - [WithRetry401] — switch off the single replay after a 401

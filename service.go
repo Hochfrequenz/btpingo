@@ -100,8 +100,10 @@ const DefaultCSRFFetchPath = "/sap/bc/adt/discovery"
 // response (ADT XML, a few hundred KiB of FI line items, etc.).
 //
 // On overshoot, the wrapped resp.Body returns ErrOnPremResponseTooLarge
-// from Read; the caller's io.ReadAll surfaces it and the handler
-// translates to btpingo.CodeUpstreamUnreachable (502).
+// from Read; the caller's io.ReadAll surfaces it. The recommended
+// translation is a 4xx (422) with a remedy, not a 502: see
+// RecommendedStatus. [*Service.OnPremResponseSizeLimit] reports the
+// effective cap.
 //
 // Override with WithOnPremResponseSizeLimit when a specific service
 // has a route that legitimately returns more.
@@ -110,8 +112,11 @@ const DefaultOnPremResponseSizeLimit int64 = 10 << 20
 // ErrOnPremResponseTooLarge is returned by reads on an on-prem response
 // body once the per-call cap configured via WithOnPremResponseSizeLimit
 // (default DefaultOnPremResponseSizeLimit) is exceeded. Callers using
-// io.ReadAll surface this error from their ReadAll call; the typical
-// translation in handlers is btpingo.CodeUpstreamUnreachable (502).
+// io.ReadAll surface this error from their ReadAll call. It classifies as
+// OnPremFailureResponseTooLarge; the recommended translation in handlers
+// is 422 with a message naming the remedy (ask for less), not 502, which
+// would look like a Cloud Connector outage to the client. See
+// RecommendedStatus.
 var ErrOnPremResponseTooLarge = errors.New("on-prem response exceeds configured size limit")
 
 // ErrOnPremCrossOriginRedirect is returned by CallOnPremise and
@@ -279,6 +284,27 @@ func NewService(env *Env, opts ...ServiceOption) (*Service, error) {
 // PrincipalPropagation handlers at startup.
 func (s *Service) Authenticators() *AuthenticatorRegistry { return s.authenticators }
 
+// OnPremResponseSizeLimit returns the effective per-call cap on an on-prem
+// response body, in bytes: the value set with WithOnPremResponseSizeLimit,
+// or DefaultOnPremResponseSizeLimit when the option was not given or was
+// zero or negative. It is fixed at NewService.
+//
+// Use it to name the limit in a response-too-large message, and to size a
+// service's own backstop cap (for an OnPremCaller that is not a *Service,
+// e.g. a test double) from the configured value rather than from
+// DefaultOnPremResponseSizeLimit. A backstop pinned to the default would
+// silently become the lower limit the day the option raises it. Handlers
+// that depend on OnPremCaller can reach it without depending on *Service
+// through a one-method interface of their own:
+//
+//	type sizeLimiter interface{ OnPremResponseSizeLimit() int64 }
+//
+//	limit := btpingo.DefaultOnPremResponseSizeLimit
+//	if l, ok := caller.(sizeLimiter); ok {
+//		limit = l.OnPremResponseSizeLimit()
+//	}
+func (s *Service) OnPremResponseSizeLimit() int64 { return s.onPremResponseSizeLimit }
+
 // CallOnPremise runs the three-leg sequence for destination `destName` and
 // forwards `method path` (path is appended to the destination's URL). The
 // destination token fetch and the destination lookup itself are both
@@ -305,9 +331,11 @@ func (s *Service) Authenticators() *AuthenticatorRegistry { return s.authenticat
 // The returned resp.Body is capped at DefaultOnPremResponseSizeLimit
 // (override via WithOnPremResponseSizeLimit). A read past the cap
 // returns ErrOnPremResponseTooLarge; an io.ReadAll caller sees that
-// error from the call and should surface it as 502
-// (CodeUpstreamUnreachable). The cap protects against an SAP/CC
-// misroute streaming gigabytes into the CF memory quota.
+// error from the call. Surface it as a 4xx (RecommendedStatus suggests
+// 422) with a remedy, not as 502: the request was valid, only its answer
+// is too large. The cap protects against an SAP/CC misroute streaming
+// gigabytes into the CF memory quota; OnPremResponseSizeLimit reports
+// its effective value.
 func (s *Service) CallOnPremise(ctx context.Context, destName, method, pathSuffix string, headers http.Header, body io.Reader) (*http.Response, error) {
 	if err := pathsuffix.Check(pathSuffix); err != nil {
 		return nil, err

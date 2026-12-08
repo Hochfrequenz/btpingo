@@ -1,0 +1,82 @@
+package btpingo
+
+import "net/http"
+
+// StatusClientClosedRequest is the non-standard 499 "client closed
+// request" status (introduced by nginx and widely understood by access-log
+// tooling). [RecommendedStatus] returns it for [OnPremFailureCanceled]:
+// the caller has gone away, so no client reads the status, and 499 keeps
+// the event out of 5xx counts in access logs and alerting.
+const StatusClientClosedRequest = 499
+
+// RecommendedStatus returns the HTTP status this package recommends for an
+// on-prem failure of the given kind, as returned by [ClassifyOnPremError].
+// It is guidance, not enforcement: nothing in this package calls it, and a
+// service is free to answer differently. It exists so that every service
+// does not have to decide again, and so that services built on this
+// package agree with one another.
+//
+// The recommended mapping, with the log level that goes with it:
+//
+//	Kind                    Status                     Log level
+//	destination_not_found   502 Bad Gateway            ERROR
+//	response_too_large      422 Unprocessable Entity   INFO
+//	timeout                 504 Gateway Timeout        ERROR
+//	canceled                499 (client closed)        INFO
+//	transport_error         502 Bad Gateway            ERROR
+//
+// Why each row:
+//
+//   - destination_not_found is a deployment misconfiguration (a destination
+//     missing in the subaccount). The client cannot fix it, and it is not
+//     the service's own fault either: the upstream leg is broken, so 502.
+//   - response_too_large is a 4xx, not a 502. The request was valid and
+//     the on-prem system answered it; it is this request's answer that is
+//     larger than the deployment's cap ([*Service.OnPremResponseSizeLimit]).
+//     The remedy (ask for less: a smaller page, fewer fields) is the
+//     client's, and a 502 would make it indistinguishable from a Cloud
+//     Connector outage. Pair the 422 with a service-specific error code and
+//     a message that names the remedy; the classifier's own detail string
+//     cannot, because only the service knows which levers its API has.
+//     Log at INFO: nothing is broken.
+//   - timeout is the service's own deadline running out while the on-prem
+//     system was still working, so 504. Clients should back off rather
+//     than retry immediately: the on-prem side usually keeps running the
+//     abandoned work.
+//   - canceled means the caller's context was cancelled, normally because
+//     the client hung up. Nobody reads the status; 499 is for the access
+//     log. Log at INFO and, where the framework allows, write no body.
+//     A cancellation of a context the service itself owns while the
+//     client is still connected is a different event; treat it as the
+//     service's own bug, not as this row.
+//   - transport_error covers everything else the on-prem leg can fail with
+//     (connectivity proxy, Cloud Connector, TLS, DNS, a cross-origin
+//     redirect), so 502.
+//
+// The error code that goes in the envelope is the service's choice:
+// [CodeUpstreamUnreachable] fits both 502 rows. For 504 and 422, consumers
+// in practice define their own codes (for example "upstream_timeout" and
+// "response_too_large", the latter matching the kind's own wire string).
+//
+// The non-2xx path (the on-prem system answered, with an error status) is
+// not covered here: see [OnPremNon2xxDetail].
+//
+// RecommendedStatus returns 0 for the empty kind (which [ClassifyOnPremError]
+// returns for a nil error), and 502 for a kind it does not know, matching
+// the classifier's own default branch.
+func RecommendedStatus(kind OnPremFailureKind) int {
+	switch kind {
+	case "":
+		return 0
+	case OnPremFailureResponseTooLarge:
+		return http.StatusUnprocessableEntity
+	case OnPremFailureTimeout:
+		return http.StatusGatewayTimeout
+	case OnPremFailureCanceled:
+		return StatusClientClosedRequest
+	default:
+		// OnPremFailureDestinationNotFound, OnPremFailureTransport and
+		// any kind added later that a caller has not yet learned.
+		return http.StatusBadGateway
+	}
+}
