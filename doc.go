@@ -115,7 +115,7 @@
 //   - [*LogonBreaker.Wrap], [*LogonBreaker.Guard], [*LogonBreaker.Gate], [*LogonBreaker.Paused], [*LogonBreaker.State]
 //   - [LogonGate] — what a readiness check needs
 //   - [BreakerOption], [WithBreakerInterval], [WithBreakerLatchAfter], [WithBreakerVerdict],
-//     [WithBreakerNow], [WithBreakerCallTimeout]
+//     [WithBreakerNow], [WithBreakerCallTimeout], [WithBreakerStrictStartup]
 //   - [Verdict], [DefaultVerdict], [PeekBody], [BreakerState]
 //   - [ErrLogonRejected], [ErrLogonUnverified], [OnPremFailureLogonRejected], [CodeSAPLogonRejected]
 //   - [DefaultBreakerInterval], [DefaultBreakerLatchAfter], [BreakerProbeRetryCap]
