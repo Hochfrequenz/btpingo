@@ -19,6 +19,7 @@ import "net/http"
 //	transport_error         502 Bad Gateway            ERROR
 //	sap_client_conflict     500 Internal Server Error  ERROR
 //	logon_rejected          503 Service Unavailable    ERROR
+//	csrf_fetch_failed       502 Bad Gateway            ERROR
 //
 // Why each row:
 //
@@ -70,8 +71,16 @@ import "net/http"
 //     ERROR: it needs an operator. ([ErrLogonUnverified] classifies as
 //     transport_error, 502: nothing is known about the logon yet.)
 //
+//   - csrf_fetch_failed means [Service.CallOnPremiseMutating]'s token fetch
+//     was answered with a non-2xx status or without a token, so the
+//     mutating request was never sent. Like destination_not_found it is
+//     a deployment problem on the upstream leg (a fetch path the node
+//     does not serve, a node that issues no token, a fetch that lands in
+//     the wrong client or is rejected with 401), which the client cannot
+//     fix: 502 with [CodeUpstreamUnreachable]. Log at ERROR.
+//
 // The error code that goes in the envelope is the service's choice:
-// [CodeUpstreamUnreachable] fits both 502 rows. For 504 and 422, consumers
+// [CodeUpstreamUnreachable] fits all three 502 rows. For 504 and 422, consumers
 // in practice define their own codes (for example "upstream_timeout" and
 // "response_too_large", the latter matching the kind's own wire string).
 //
@@ -102,6 +111,8 @@ func RecommendedStatus(kind OnPremFailureKind) int {
 		return http.StatusInternalServerError
 	case OnPremFailureLogonRejected:
 		return http.StatusServiceUnavailable
+	case OnPremFailureCSRFFetchFailed:
+		return http.StatusBadGateway
 	default:
 		// OnPremFailureDestinationNotFound, OnPremFailureTransport and
 		// any kind added later that a caller has not yet learned.

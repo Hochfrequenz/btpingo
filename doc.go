@@ -77,7 +77,7 @@
 //
 //   - [ErrNoDestinationBinding], [ErrNoConnectivityBinding], [ErrNoXSUAABinding]
 //   - [ErrDestinationNotFound], [ErrNotInCloudFoundry]
-//   - [ErrOnPremResponseTooLarge], [ErrOnPremCrossOriginRedirect]
+//   - [ErrOnPremResponseTooLarge], [ErrOnPremCrossOriginRedirect], [ErrCSRFFetchFailed]
 //
 // ## Response compression
 //
@@ -97,7 +97,8 @@
 //   - [OnPremFailureKind] — typed classifier; stable wire format
 //   - [OnPremFailureDestinationNotFound], [OnPremFailureResponseTooLarge],
 //     [OnPremFailureTimeout], [OnPremFailureCanceled], [OnPremFailureTransport],
-//     [OnPremFailureSAPClientConflict], [OnPremFailureLogonRejected]
+//     [OnPremFailureSAPClientConflict], [OnPremFailureLogonRejected],
+//     [OnPremFailureCSRFFetchFailed]
 //   - [ClassifyOnPremError] — (kind, detail) for error envelopes (err path)
 //   - [RecommendedStatus], [StatusClientClosedRequest] — recommended HTTP status per kind
 //   - [Origin401], [Origin401Kind] ([Origin401None], [Origin401OnPrem], [Origin401Proxy]) —
@@ -126,7 +127,8 @@
 // attempts separated by a jittered 100–200ms wait. [Retryable] permits only
 // plain transport errors and HTTP 502/503. Timeouts and HTTP 504 are excluded
 // because another attempt doubles latency and adds load to an already slow
-// upstream. Cancellation, missing destinations, oversized responses, and all
+// upstream. Cancellation, missing destinations, oversized responses, a CSRF
+// token fetch ([ErrCSRFFetchFailed]) answered other than 502/503, and all
 // other statuses (including 401/403) are returned without retrying. The
 // service's existing credential and CSRF retries are unchanged.
 //

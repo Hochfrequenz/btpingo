@@ -3,6 +3,7 @@ package btpingo_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -456,24 +457,31 @@ func Test_CallOnPremiseMutating_CustomFetchPath(t *testing.T) {
 	then.AssertThat(t, sap.lastMutatingTk.Load(), is.EqualTo[any]("tok-custom"))
 }
 
-// Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent
+// Test_CallOnPremiseMutating_FailedFetchIsCSRFFetchFailedAndNothingSent
 // pins what the OnPremMutator / CallOnPremiseMutating docs promise about
-// a failed token fetch: the mutating request never reaches SAP, the
-// error classifies as OnPremFailureTransport and Retryable accepts it,
-// and a 401 on the fetch is replayed once (two logons) unless
-// WithRetry401(false) is set.
-func Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent(t *testing.T) {
+// a token fetch that was answered without a token: the mutating request
+// never reaches SAP, the error wraps ErrCSRFFetchFailed, classifies as
+// OnPremFailureCSRFFetchFailed (502) and is retryable only after a fetch
+// answered 502 or 503, and a 401 on
+// the fetch is replayed once (two logons) unless WithRetry401(false) is
+// set.
+func Test_CallOnPremiseMutating_FailedFetchIsCSRFFetchFailedAndNothingSent(t *testing.T) {
 	cases := []struct {
 		name      string
 		status    int
 		opts      []btpingo.ServiceOption
 		wantHits  int32
 		wantInErr string
+		retryable bool
 	}{
-		{"2xx without token", http.StatusOK, nil, 1, "empty X-CSRF-Token header"},
-		{"fetch path missing", http.StatusNotFound, nil, 1, "status 404"},
-		{"401, replayed once", http.StatusUnauthorized, nil, 2, "status 401"},
-		{"401, no replay", http.StatusUnauthorized, []btpingo.ServiceOption{btpingo.WithRetry401(false)}, 1, "status 401"},
+		{"2xx without token", http.StatusOK, nil, 1, "empty X-CSRF-Token header", false},
+		{"fetch path missing", http.StatusNotFound, nil, 1, "status 404", false},
+		{"401, replayed once", http.StatusUnauthorized, nil, 2, "status 401", false},
+		{"401, no replay", http.StatusUnauthorized, []btpingo.ServiceOption{btpingo.WithRetry401(false)}, 1, "status 401", false},
+		{"500", http.StatusInternalServerError, nil, 1, "status 500", false},
+		{"502 is retryable", http.StatusBadGateway, nil, 1, "status 502", true},
+		{"503 is retryable", http.StatusServiceUnavailable, nil, 1, "status 503", true},
+		{"504 is not", http.StatusGatewayTimeout, nil, 1, "status 504", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -495,9 +503,11 @@ func Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent(t *tes
 				http.MethodPost, "/x", nil, bytes.NewReader([]byte(`{}`)))
 			then.AssertThat(t, resp == nil, is.True())
 			then.AssertThat(t, strings.Contains(err.Error(), c.wantInErr), is.True())
+			then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.True())
 			kind, _ := btpingo.ClassifyOnPremError(err)
-			then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureTransport))
-			then.AssertThat(t, btpingo.Retryable(resp, err), is.True())
+			then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureCSRFFetchFailed))
+			then.AssertThat(t, btpingo.RecommendedStatus(kind), is.EqualTo(http.StatusBadGateway))
+			then.AssertThat(t, btpingo.Retryable(resp, err), is.EqualTo(c.retryable))
 			then.AssertThat(t, mutating.Load(), is.EqualTo(int32(0)))
 			then.AssertThat(t, hits.Load(), is.EqualTo(c.wantHits))
 
@@ -509,4 +519,72 @@ func Test_CallOnPremiseMutating_FailedFetchIsTransportErrorAndNothingSent(t *tes
 			then.AssertThat(t, hits.Load(), is.EqualTo(2*c.wantHits))
 		})
 	}
+}
+
+// A fetch that fails without an answer keeps the kind of its own error:
+// ErrCSRFFetchFailed is only for a fetch that was answered without a
+// token. A timeout stays a timeout, a dropped connection a transport
+// error, and a call a LogonBreaker refused stays logon_rejected.
+func Test_CallOnPremiseMutating_FetchWithoutAnAnswerKeepsItsKind(t *testing.T) {
+	post := func(ctx context.Context, svc *btpingo.Service) error {
+		resp, err := svc.CallOnPremiseMutating(ctx, "D", http.MethodPost, "/x", nil, bytes.NewReader([]byte(`{}`)))
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	t.Run("timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		defer sap.Close()
+		defer close(release)
+		svc, err := btpingo.NewService(newBTPStackRoutedThrough(t, sap.URL).Env)
+		then.AssertThat(t, err, is.Nil())
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err = post(ctx, svc)
+		then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.False())
+		kind, _ := btpingo.ClassifyOnPremError(err)
+		then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureTimeout))
+	})
+	t.Run("proxy unreachable", func(t *testing.T) {
+		sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer sap.Close()
+		stack := newBTPStackRoutedThrough(t, sap.URL)
+		svc, err := btpingo.NewService(stack.Env)
+		then.AssertThat(t, err, is.Nil())
+		stack.Proxy.Close()
+		err = post(context.Background(), svc)
+		then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.False())
+		kind, _ := btpingo.ClassifyOnPremError(err)
+		then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureTransport))
+		then.AssertThat(t, btpingo.Retryable(nil, err), is.True())
+	})
+	t.Run("refused by a logon breaker", func(t *testing.T) {
+		var hits atomic.Int32
+		sap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("WWW-Authenticate", `Basic realm="SAP"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer sap.Close()
+		svc, err := btpingo.NewService(newBTPStackRoutedThrough(t, sap.URL).Env,
+			btpingo.WithLogonBreaker(btpingo.NewLogonBreaker()))
+		then.AssertThat(t, err, is.Nil())
+		// The first fetch is answered with a rejected logon: no token.
+		err = post(context.Background(), svc)
+		kind, _ := btpingo.ClassifyOnPremError(err)
+		then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureCSRFFetchFailed))
+		// The breaker is open now; the next fetch is refused unsent.
+		err = post(context.Background(), svc)
+		then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.False())
+		kind, _ = btpingo.ClassifyOnPremError(err)
+		then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureLogonRejected))
+		then.AssertThat(t, hits.Load(), is.EqualTo(int32(1)))
+	})
 }

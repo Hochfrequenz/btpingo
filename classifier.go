@@ -29,6 +29,13 @@ const (
 	// destination credentials, unlocking the user and, if the breaker
 	// latched, restarting the app, not a client retry.
 	OnPremFailureLogonRejected OnPremFailureKind = "logon_rejected"
+	// OnPremFailureCSRFFetchFailed: the CSRF token fetch of
+	// [Service.CallOnPremiseMutating] was answered without a token
+	// ([ErrCSRFFetchFailed]); the mutating request was not sent. A
+	// configuration problem (fetch path, client, a node that issues no
+	// token), not a network fault: answer 502. [Retryable] retries it only
+	// when the fetch itself was answered 502 or 503.
+	OnPremFailureCSRFFetchFailed OnPremFailureKind = "csrf_fetch_failed"
 )
 
 // ClassifyOnPremError maps an error from [Service.CallOnPremise] or
@@ -45,12 +52,14 @@ const (
 //   - errors.Is(err, [ErrDestinationNotFound])     → ([OnPremFailureDestinationNotFound], "destination not found")
 //   - errors.Is(err, [ErrOnPremResponseTooLarge])  → ([OnPremFailureResponseTooLarge],    "on-premise response exceeded configured size limit")
 //   - errors.Is(err, [ErrSAPClientConflict])       → ([OnPremFailureSAPClientConflict],   "sap-client supplied twice")
+//   - errors.Is(err, [ErrCSRFFetchFailed])         → ([OnPremFailureCSRFFetchFailed],     "on-premise csrf token fetch failed")
 //   - errors.Is(err, context.DeadlineExceeded)     → ([OnPremFailureTimeout],             "on-premise call timed out")
 //   - errors.Is(err, context.Canceled)             → ([OnPremFailureCanceled],            "on-premise call canceled")
 //   - default                                      → ([OnPremFailureTransport],           "on-premise transport error")
 //
 // The default branch is intentionally coarse: the on-prem stack
-// today does not tag connectivity-proxy failures, token-fetch failures,
+// today does not tag connectivity-proxy failures, token-fetch failures
+// (the BTP tokens; the CSRF token fetch has [ErrCSRFFetchFailed]),
 // TLS handshake errors, or DNS failures with sentinel errors, so a
 // finer split would be guessing. Tightening the default is follow-up
 // work that requires adding sentinels in this package first.
@@ -72,6 +81,9 @@ func ClassifyOnPremError(err error) (OnPremFailureKind, string) {
 		// A caller bug caught before anything was sent: not a
 		// transport fault, and not worth retrying.
 		return OnPremFailureSAPClientConflict, "sap-client supplied twice"
+	case errors.Is(err, ErrCSRFFetchFailed):
+		// Answered, but without a token: nothing was sent.
+		return OnPremFailureCSRFFetchFailed, "on-premise csrf token fetch failed"
 	case errors.Is(err, context.DeadlineExceeded):
 		return OnPremFailureTimeout, "on-premise call timed out"
 	case errors.Is(err, context.Canceled):

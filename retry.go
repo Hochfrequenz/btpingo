@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/hochfrequenz/btpingo/internal/onprem"
 )
 
 // RetryPolicy controls [Retry], [RetryMutating], [RetryDo] and
@@ -34,11 +36,28 @@ type RetryPolicy struct {
 // error. Timeouts (including net.Error timeouts), cancellation, missing
 // destinations, oversized responses, a caller-supplied sap-client
 // ([ErrSAPClientConflict]), calls a [LogonBreaker] refused
-// ([ErrLogonRejected], [ErrLogonUnverified]), and all other statuses are not
-// retried.
+// ([ErrLogonRejected], [ErrLogonUnverified]), and all other statuses are
+// not retried.
+//
+// A failed CSRF token fetch ([ErrCSRFFetchFailed]) follows the status rule
+// above, applied to the fetch's own status: retried only when the fetch
+// was answered 502 or 503 (a gateway or an overloaded system in between,
+// which can pass), never otherwise. A missing fetch path, a node that
+// issues no token (a 2xx without one) or a fetch in the wrong client
+// answers the same way on every attempt, and a fetch rejected with 401
+// would cost another failed logon each time. The retry itself is safe:
+// the mutating request was never sent. A fetch that failed without an
+// answer (a transport error, a timeout) keeps the kind of that error, and
+// Retryable treats it like any other call.
 // It neither reads nor closes resp.Body and does not inspect application codes.
 func Retryable(resp *http.Response, err error) bool {
 	if err != nil {
+		var fetchErr *onprem.FetchError
+		if errors.As(err, &fetchErr) {
+			// A CSRF token fetch answered without a token; see above.
+			return resp == nil && (fetchErr.Status == http.StatusBadGateway ||
+				fetchErr.Status == http.StatusServiceUnavailable)
+		}
 		kind, _ := ClassifyOnPremError(err)
 		var netErr net.Error
 		return resp == nil && kind == OnPremFailureTransport &&
