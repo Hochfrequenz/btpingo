@@ -990,3 +990,169 @@ func Test_Breaker_NestedGuardForAnotherDestinationIsGuarded(t *testing.T) {
 	}
 	r.wantCalls(t, 1)
 }
+
+func csrfRequired(int) (*http.Response, error) {
+	resp, err := answer(http.StatusForbidden, false)
+	resp.Header.Set("X-CSRF-Token", "Required")
+	return resp, err
+}
+
+// With WithBreakerStrictStartup every verifier that learned nothing opens
+// the unverified gap, not only one that ran into the breaker's own timeout.
+func Test_Breaker_StrictStartupGapAfterEveryVerifierThatLearnedNothing(t *testing.T) {
+	for name, first := range map[string]func(int) (*http.Response, error){
+		"transport error":                             refused,
+		"reset after the logon":                       func(int) (*http.Response, error) { return nil, errors.New("read: connection reset by peer") },
+		"breaker's own timeout (also without strict)": timedOut,
+		"status the verdict skips":                    func(int) (*http.Response, error) { return answer(http.StatusBadGateway, false) },
+		"one proxy-looking 401":                       proxy401,
+		"csrf required":                               csrfRequired,
+		"panic":                                       func(int) (*http.Response, error) { panic("boom") },
+		"nil response and no error":                   func(int) (*http.Response, error) { return nil, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				interval, gap time.Duration
+			}{
+				{15 * time.Minute, btpingo.BreakerProbeRetryCap},
+				{20 * time.Second, 20 * time.Second},
+			} {
+				r := newRig(replies(func(n int) (*http.Response, error) {
+					if n == 1 {
+						return first(n)
+					}
+					return ok(n)
+				}), tc.interval, btpingo.WithBreakerStrictStartup(true))
+				func() {
+					defer func() { _ = recover() }()
+					_ = r.call(context.Background())
+				}()
+				r.wantState(t, btpingo.BreakerUnverified)
+				for i := 0; i < 5; i++ {
+					err := r.call(context.Background())
+					if !errors.Is(err, btpingo.ErrLogonUnverified) {
+						t.Fatalf("interval %v, in the gap: %v", tc.interval, err)
+					}
+					if kind, _ := btpingo.ClassifyOnPremError(err); kind != btpingo.OnPremFailureTransport {
+						t.Fatalf("unverified classifies as %q, want transport_error", kind)
+					}
+				}
+				if !errors.Is(r.b.Paused(dest), btpingo.ErrLogonUnverified) || !errors.Is(r.b.Gate(), btpingo.ErrLogonUnverified) {
+					t.Fatal("Paused and Gate must report the gap")
+				}
+				r.wantCalls(t, 1)
+				r.clk.advance(tc.gap - time.Nanosecond)
+				if err := r.call(context.Background()); !errors.Is(err, btpingo.ErrLogonUnverified) {
+					t.Fatalf("just before the gap ends: %v", err)
+				}
+				r.clk.advance(time.Nanosecond)
+				if err := r.call(context.Background()); err != nil {
+					t.Fatalf("after the gap the next call verifies: %v", err)
+				}
+				r.wantCalls(t, 2)
+				r.wantState(t, btpingo.BreakerClosed)
+			}
+		})
+	}
+}
+
+// The trade-off of the strict rule: a caller's own short deadline (a
+// readiness probe, say) opens the gap too. The default rule does not
+// (Test_Breaker_NoUnverifiedGapAfterOtherVerifierErrors).
+func Test_Breaker_StrictStartupGapAfterTheCallersOwnDeadline(t *testing.T) {
+	r := newRig(replies(func(n int) (*http.Response, error) {
+		if n == 1 {
+			// Past the caller's deadline; whose deadline it is was fixed
+			// at admission, so the sleep only makes the scene realistic.
+			time.Sleep(30 * time.Millisecond)
+			return timedOut(n)
+		}
+		return ok(n)
+	}), time.Minute, btpingo.WithBreakerStrictStartup(true))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_ = r.call(ctx)
+	if err := r.call(context.Background()); !errors.Is(err, btpingo.ErrLogonUnverified) {
+		t.Fatalf("strict: a caller's own deadline starts the gap: %v", err)
+	}
+	r.wantCalls(t, 1)
+}
+
+// A call waiting for the verifier when it learns nothing must see the gap,
+// not become the next verifier: the gap is set before the waiters wake.
+func Test_Breaker_StrictStartupWaiterSeesTheGap(t *testing.T) {
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	r := newRig(replies(func(n int) (*http.Response, error) {
+		if n == 1 {
+			close(arrived)
+			<-release
+			return refused(n)
+		}
+		return ok(n)
+	}), time.Minute, btpingo.WithBreakerStrictStartup(true))
+	first := make(chan error, 1)
+	go func() { first <- r.call(context.Background()) }()
+	<-arrived
+	waiters := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() { waiters <- r.call(context.Background()) }()
+	}
+	// Let the waiters queue up behind the verifier. Not load-bearing: a
+	// waiter that arrives after the verifier ended meets the gap too.
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if err := <-first; err == nil {
+		t.Fatal("the verifier must return its transport error")
+	}
+	for i := 0; i < 3; i++ {
+		if err := <-waiters; !errors.Is(err, btpingo.ErrLogonUnverified) {
+			t.Fatalf("waiter: %v", err)
+		}
+	}
+	r.wantCalls(t, 1)
+}
+
+// Lost answers before the first verdict cost at most one logon per gap,
+// however many calls arrive.
+func Test_Breaker_StrictStartupBoundsLostAnswersByTime(t *testing.T) {
+	lost := func(int) (*http.Response, error) { return nil, errors.New("read: connection reset by peer") }
+	for name, tc := range map[string]struct {
+		strict bool
+		want   int
+	}{
+		"strict":  {true, 10},   // one per BreakerProbeRetryCap over 10 minutes
+		"default": {false, 600}, // every call verifies at once
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(replies(lost), btpingo.DefaultBreakerInterval, btpingo.WithBreakerStrictStartup(tc.strict))
+			r.callN(600, time.Second) // ten minutes, one call a second
+			if got := int(r.s.calls.Load()); got != tc.want {
+				t.Fatalf("calls that reached the system = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// Once a verdict exists the strict rule changes nothing.
+func Test_Breaker_StrictStartupDoesNotPauseAVerifiedDestination(t *testing.T) {
+	r := newRig(replies(func(n int) (*http.Response, error) {
+		if n == 1 {
+			return ok(n)
+		}
+		return refused(n)
+	}), time.Minute, btpingo.WithBreakerStrictStartup(true))
+	r.callN(5, 0)
+	r.wantCalls(t, 5)
+	if err := r.b.Paused(dest); err != nil {
+		t.Fatal(err)
+	}
+	r.wantState(t, btpingo.BreakerClosed)
+}
+
+// Strict false is the default rule.
+func Test_Breaker_StrictStartupFalseIsTheDefault(t *testing.T) {
+	r := newRig(replies(refused), time.Minute, btpingo.WithBreakerStrictStartup(true), btpingo.WithBreakerStrictStartup(false))
+	r.callN(3, 0)
+	r.wantCalls(t, 3)
+}
