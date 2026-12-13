@@ -66,6 +66,15 @@ func Test_ClassifyOnPremError_TransportFallback(t *testing.T) {
 	then.AssertThat(t, detail, is.EqualTo("on-premise transport error"))
 }
 
+func Test_ClassifyOnPremError_CSRFFetchFailed(t *testing.T) {
+	err := fmt.Errorf("%w: /fetch returned status 404: ", btpingo.ErrCSRFFetchFailed)
+	kind, detail := btpingo.ClassifyOnPremError(err)
+	then.AssertThat(t, kind, is.EqualTo(btpingo.OnPremFailureCSRFFetchFailed))
+	then.AssertThat(t, string(kind), is.EqualTo("csrf_fetch_failed"))
+	then.AssertThat(t, detail, is.EqualTo("on-premise csrf token fetch failed"))
+	then.AssertThat(t, btpingo.Retryable(nil, err), is.False())
+}
+
 // Service.CallOnPremise wraps errors with fmt.Errorf("...: %w", err);
 // the classifier must walk that chain via errors.Is to remain accurate
 // across wraps that the production code already does today.

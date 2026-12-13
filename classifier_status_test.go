@@ -28,6 +28,7 @@ func Test_RecommendedStatus_PerKind(t *testing.T) {
 		{btpingo.OnPremFailureTransport, 502},
 		{btpingo.OnPremFailureSAPClientConflict, 500},
 		{btpingo.OnPremFailureLogonRejected, 503},
+		{btpingo.OnPremFailureCSRFFetchFailed, 502},
 	}
 	for _, c := range cases {
 		t.Run(string(c.kind), func(t *testing.T) {
@@ -67,6 +68,7 @@ func Test_RecommendedStatus_ComposesWithClassifier(t *testing.T) {
 		{context.DeadlineExceeded, http.StatusGatewayTimeout},
 		{context.Canceled, 499},
 		{errors.New("dial tcp: connection refused"), http.StatusBadGateway},
+		{btpingo.ErrCSRFFetchFailed, http.StatusBadGateway},
 	}
 	for _, c := range cases {
 		t.Run(c.err.Error(), func(t *testing.T) {
