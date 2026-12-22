@@ -271,6 +271,6 @@ func Test_HandlerCaller_Mutating_CSRFHandshake(t *testing.T) {
 		cl := newCaller(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }))
 		resp, err := post(cl, "a")
 		then.AssertThat(t, resp == nil, is.True())
-		then.AssertThat(t, err, is.Not(is.Nil()))
+		then.AssertThat(t, errors.Is(err, btpingo.ErrCSRFFetchFailed), is.True())
 	})
 }

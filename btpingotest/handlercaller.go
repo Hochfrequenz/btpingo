@@ -224,7 +224,7 @@ func NewHandlerCaller(h http.Handler, opts ...HandlerCallerOption) (*HandlerCall
 		Timeout:       c.timeout,
 		CheckRedirect: onprem.RedirectPolicy(btpingo.ErrOnPremCrossOriginRedirect),
 	}
-	c.csrf = onprem.NewCSRF(c.csrfPath)
+	c.csrf = onprem.NewCSRF(c.csrfPath, btpingo.ErrCSRFFetchFailed)
 	return c, nil
 }
 
